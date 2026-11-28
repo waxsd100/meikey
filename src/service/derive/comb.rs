@@ -257,15 +257,32 @@ impl Table {
             let p = row[usize::from(d.unsigned_abs())];
             if d < 0 { p.neg() } else { p }
         };
+        let prefetch_ahead = |row: &[Niels; COLS], ds: &[i16; N], k: usize| {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(&next_d) = ds.get(k + 2) {
+                let p: *const i8 = (&raw const row[usize::from(next_d.unsigned_abs())]).cast();
+                // SAFETY: _mm_prefetch はヒント命令なので任意のアドレスに対して安全
+                unsafe {
+                    use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                    _mm_prefetch::<_MM_HINT_T0>(p);
+                    _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(64));
+                }
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            let _ = (row, ds, k);
+        };
 
         // 最初の桁は単位元への加算なので、表の値をそのまま座標にする
         let row = self.row(0);
-        for (acc, &d) in out.iter_mut().zip(&digits[0]) {
+        let ds0 = &digits[0];
+        for (k, (acc, &d)) in out.iter_mut().zip(ds0).enumerate() {
+            prefetch_ahead(row, ds0, k);
             *acc = entry(row, d).to_extended();
         }
         for (i, ds) in digits.iter().enumerate().take(ROWS - 1).skip(1) {
             let row = self.row(i);
-            for (acc, &d) in out.iter_mut().zip(ds) {
+            for (k, (acc, &d)) in out.iter_mut().zip(ds).enumerate() {
+                prefetch_ahead(row, ds, k);
                 if d != 0 {
                     *acc = acc.add_niels(&entry(row, d));
                 }
@@ -273,10 +290,18 @@ impl Table {
         }
         // 最上位桁（0 以上。表には 2^254 * B を足してあるので、桁が 0 でも単位元ではない）
         let row = self.row(ROWS - 1);
-        for (acc, &d) in out.iter_mut().zip(&digits[ROWS - 1]) {
+        let last = &digits[ROWS - 1];
+        for (k, (acc, &d)) in out.iter_mut().zip(last).enumerate() {
+            prefetch_ahead(row, last, k);
             *acc = acc.add_niels_last(&entry(row, d));
         }
     }
+}
+
+/// 1 行目のエントリ用: `(y+x, y-x)` から `2xy = (2x)·(2y) / 2` を求める（最初の点を乗算なしで拡張座標にする）
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn row0_xy2(ypx: Fe, ymx: Fe) -> Fe {
+    (ypx - ymx) * (ypx + ymx) * INV2
 }
 
 /// 幅 `w` の表の行数（桁数）と、1行のエントリ数。m（251 ビット）を w ビットずつの桁にし、最上位の桁に

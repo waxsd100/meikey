@@ -4,7 +4,7 @@ use crate::lang::{t, tf};
 use crate::model::backend::Simd;
 use crate::model::key::{self, PUBLIC_B64_LEN, VanityKey};
 use crate::model::search::{Cancel, Outcome, SearchConfig, SeedSource, Stats, counter_seed};
-use crate::service::derive::{BATCH, Deriver, PublicKeys, Seeds};
+use crate::service::derive::{BATCH, CounterMid, Deriver, PublicKeys, Seeds};
 use crate::service::matcher::Matcher;
 use rand::Rng;
 use rand::rngs::ChaCha20Rng;
@@ -256,24 +256,26 @@ fn worker(config: &SearchConfig, stop: &AtomicBool, tries: &AtomicU64, found: &O
     let mut publics: PublicKeys = [[0u8; 32]; BATCH];
     let mut b64 = [0u8; PUBLIC_B64_LEN];
 
-    // 低セキュリティモード（SeedSource::Counter）では、乱数はスレッドごとに1回だけ作り、通し番号を足していく
+    // 低セキュリティモード（SeedSource::Counter）では、乱数はスレッドごとに1回だけ作り、
+    // SHA-512 の途中状態を前計算して通し番号だけを進める（シード配列も作らない）
     let mut base = [0u8; 32];
-    rng.fill_bytes(&mut base);
+    let mid = (config.seeds == SeedSource::Counter).then(|| {
+        rng.fill_bytes(&mut base);
+        CounterMid::new(&base)
+    });
     let mut counter = 0u64;
     while !stop.load(Relaxed) {
-        match config.seeds {
-            SeedSource::ChaCha20 => seeds.iter_mut().for_each(|s| rng.fill_bytes(s)),
-            SeedSource::Counter => {
-                for s in seeds.iter_mut() {
-                    *s = counter_seed(&base, counter);
-                    counter += 1;
-                }
-            }
-        }
+        let batch_start = counter;
         // x の符号は、文字列が含まれそうな鍵だけ計算する（ほとんどの鍵は符号によらず含まれない）
-        deriver.public_keys_unsigned(&seeds, &mut publics);
+        if let Some(mid) = &mid {
+            deriver.public_keys_counter(mid, batch_start, &mut publics);
+            counter = counter.wrapping_add(BATCH as u64);
+        } else {
+            rng.fill_bytes(seeds.as_flattened_mut());
+            deriver.public_keys_unsigned(&seeds, &mut publics);
+        }
 
-        for (i, (seed, public)) in seeds.iter().zip(&publics).enumerate() {
+        for (i, public) in publics.iter().enumerate() {
             key::encode_public_b64(public, &mut b64);
             let Some((pattern, matcher)) = &judge else {
                 std::hint::black_box(&b64); // 判定せずに回す
@@ -291,11 +293,15 @@ fn worker(config: &SearchConfig, stop: &AtomicBool, tries: &AtomicU64, found: &O
                 continue;
             }
             if hit {
+                let seed = match config.seeds {
+                    SeedSource::ChaCha20 => seeds[i],
+                    SeedSource::Counter => counter_seed(&base, batch_start.wrapping_add(i as u64)),
+                };
                 // 書き出す鍵は ed25519-dalek で計算し直すので、そちらでも一致するか確かめる
                 // （判定は総当たりの Pattern::is_match）。一致しなければ高速版の計算か検索が
                 // 間違っている（バグ）ので止める
                 assert!(
-                    pattern.is_match(&VanityKey::from_seed(*seed).public_b64()),
+                    pattern.is_match(&VanityKey::from_seed(seed).public_b64()),
                     "{}",
                     tf!(
                         "内部エラー: {}・{} の結果が ed25519-dalek・総当たりと不一致",
@@ -304,7 +310,7 @@ fn worker(config: &SearchConfig, stop: &AtomicBool, tries: &AtomicU64, found: &O
                         config.find
                     )
                 );
-                let _ = found.set(*seed); // 同時に当たったら先着を採用
+                let _ = found.set(seed); // 同時に当たったら先着を採用
                 stop.store(true, Relaxed);
                 tries.fetch_add(i as u64 + 1, Relaxed);
                 wipe(&mut seeds, &mut base);

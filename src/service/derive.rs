@@ -12,14 +12,15 @@
 //! 中の部品（crate の外には公開しない）:
 //! - `field` — GF(2^255 - 19) の体演算（51 ビット × 5 リム）
 //! - `comb` — 櫛形テーブルによる固定基点倍算
-//! - `ct` — 定数時間の固定基点倍算（符号付き 2^5 進の櫛形テーブル。SIMD の経路は `avx2`・`avx512` の中）
+//! - `ct` — 定数時間の固定基点倍算（符号付き 2^W 進の櫛形テーブル。SIMD の経路は `avx2`・`avx512` の中）
 //! - `avx2`・`avx512` — 倍算を4鍵・8鍵ずつ同時に
 //! - `amx` — 体の乗算を AMX のタイル演算で（実験的。feature `amx`）
-//! - `sha512x4`・`sha512x8` — SHA-512 を4シード・8シードずつ同時に
+//! - `sha512`・`sha512x4`・`sha512x8` — SHA-512（1・4・8 シード同時、および低セキュリティモードの途中状態）
 
 pub(crate) mod comb;
 pub(crate) mod ct;
 pub(crate) mod field;
+pub(crate) mod sha512;
 
 // SIMD の部品は x86_64 だけ
 cfg_select! {
@@ -33,8 +34,8 @@ cfg_select! {
 
         #[cfg(feature = "amx")]
         use amx::Amx;
-        use avx2::{Avx2, CtTable4, Table4};
-        use avx512::{Avx512, Ifma};
+        use avx2::{Avx2, CtTable4, Ext4, Table4};
+        use avx512::{Avx512, Ext8, Ifma};
     }
     _ => {}
 }
@@ -45,7 +46,7 @@ use comb::{Extended, Table};
 use curve25519_dalek::edwards::EdwardsPoint;
 use curve25519_dalek::scalar::clamp_integer;
 use field::Fe;
-use sha2::{Digest, Sha512};
+pub(crate) use sha512::CounterMid;
 
 /// 一度にまとめて計算する鍵の数
 pub const BATCH: usize = 256;
@@ -192,36 +193,78 @@ impl std::fmt::Display for Backend {
     }
 }
 
+/// バッチごとにヒープ確保しないよう、使う SIMD 経路に合わせて1度だけ確保しておく中間バッファ
+enum SimdScratch {
+    #[cfg(target_arch = "x86_64")]
+    Ifma(Box<[Ext8<avx512::ifma::Fe5>; BATCH / 8]>),
+    #[cfg(target_arch = "x86_64")]
+    Avx512(Box<[Ext8<avx512::f::Fe10>; BATCH / 8]>),
+    #[cfg(target_arch = "x86_64")]
+    Avx2(Box<[Ext4; BATCH / 4]>),
+    None,
+}
+
+impl SimdScratch {
+    fn for_lanes(lanes: Lanes) -> Self {
+        match lanes {
+            #[cfg(all(target_arch = "x86_64", feature = "amx"))]
+            Lanes::Amx(_) => SimdScratch::Avx512(Box::new([Ext8::zeroed(); BATCH / 8])),
+            #[cfg(target_arch = "x86_64")]
+            Lanes::Ifma(_) => SimdScratch::Ifma(Box::new([Ext8::zeroed(); BATCH / 8])),
+            #[cfg(target_arch = "x86_64")]
+            Lanes::Avx512(_) => SimdScratch::Avx512(Box::new([Ext8::zeroed(); BATCH / 8])),
+            #[cfg(target_arch = "x86_64")]
+            Lanes::Avx2(_) => SimdScratch::Avx2(Box::new([Ext4::zeroed(); BATCH / 4])),
+            Lanes::Scalar => SimdScratch::None,
+        }
+    }
+}
+
 /// スレッドごとに1つ持つ作業領域
 pub struct Deriver {
     backend: Backend,
     lanes: Lanes,
+    /// 秘密スカラー（バッチごとにゼロクリアせず使い回し、[`Drop`] で消去する）
+    scalars: Box<Seeds>,
+    simd_scratch: SimdScratch,
     points: Box<[Extended; BATCH]>,
     /// x の分子と分母（最後の加算の分数の形で x = X/T。x の符号を後から計算するため）
     xs: Box<[Fe; BATCH]>,
     xds: Box<[Fe; BATCH]>,
     /// 1/xds（直前の計算で、符号を初めて聞かれたときに全部まとめて計算する）
-    xinvs: Option<Box<[Fe; BATCH]>>,
-    /// y の分母の逆元 1/Z（逆元を計算したあと）
+    xinvs: Box<[Fe; BATCH]>,
+    has_xinvs: bool,
+    /// Montgomery 一括逆元用の作業領域（`u = y * prefix` と `z`）
+    us: Box<[Fe; BATCH]>,
     zs: Box<[Fe; BATCH]>,
     scratch: Vec<Fe>,
-    /// curve25519-dalek の倍算（SIMD の無い CPU での定数時間の倍算）で計算した x の符号。
-    /// ほかの経路では `xs`・`zs` から [`Deriver::sign`] で後から計算する
+    /// curve25519-dalek の倍算（SIMD の無い CPU での定数時間の倍算）で計算した x の符号
     signs: Box<[u8; BATCH]>,
     /// 直前の計算で `signs` を使ったか
     dalek: bool,
 }
 
+impl Drop for Deriver {
+    fn drop(&mut self) {
+        zeroize::Zeroize::zeroize(self.scalars.as_flattened_mut());
+    }
+}
+
 impl Deriver {
     pub fn new(backend: Backend) -> Self {
         backend.prepare();
+        let lanes = Lanes::detect(backend.simd);
         Self {
             backend,
-            lanes: Lanes::detect(backend.simd),
+            lanes,
+            scalars: Box::new([[0u8; 32]; BATCH]),
+            simd_scratch: SimdScratch::for_lanes(lanes),
             points: Box::new([Extended::IDENTITY; BATCH]),
             xs: Box::new([Fe::ZERO; BATCH]),
             xds: Box::new([Fe::ZERO; BATCH]),
-            xinvs: None,
+            xinvs: Box::new([Fe::ZERO; BATCH]),
+            has_xinvs: false,
+            us: Box::new([Fe::ZERO; BATCH]),
             zs: Box::new([Fe::ZERO; BATCH]),
             scratch: Vec::with_capacity(BATCH),
             signs: Box::new([0; BATCH]),
@@ -232,56 +275,82 @@ impl Deriver {
     /// 全シードの公開鍵（圧縮形式）
     pub fn public_keys(&mut self, seeds: &Seeds, out: &mut PublicKeys) {
         self.public_keys_unsigned(seeds, out);
-        for (k, o) in out.iter_mut().enumerate() {
-            o[31] |= self.sign(k) << 7;
+        if self.dalek {
+            for (o, &s) in out.iter_mut().zip(self.signs.iter()) {
+                o[31] |= s << 7;
+            }
+            return;
+        }
+        // 全鍵の符号が必ず要るので、一括逆元でまとめて求めて付ける
+        self.ensure_xinvs();
+        for ((o, &x), &xinv) in out.iter_mut().zip(self.xs.iter()).zip(self.xinvs.iter()) {
+            o[31] |= ((x * xinv).to_bytes()[0] & 1) << 7;
         }
     }
 
     /// 全シードの公開鍵を、x の符号（最後のバイトの最上位ビット）を 0 にして。符号は [`Deriver::sign`] で、
     /// 要るときだけ計算する（探索では、文字列が含まれそうな鍵だけ）
     pub fn public_keys_unsigned(&mut self, seeds: &Seeds, out: &mut PublicKeys) {
-        self.xinvs = None;
-        let mut scalars = self.scalars(seeds);
+        self.fill_scalars(seeds);
+        self.derive_from_scalars(out);
+    }
+
+    /// 低セキュリティモード（[`crate::model::search::SeedSource::Counter`]）用: [`CounterMid`] と先頭の通し番号 `start` から、
+    /// シード配列を作らずに直接 [`BATCH`] 個の符号なし公開鍵を計算する
+    pub(crate) fn public_keys_counter(
+        &mut self,
+        mid: &CounterMid,
+        start: u64,
+        out: &mut PublicKeys,
+    ) {
+        self.fill_scalars_counter(mid, start);
+        self.derive_from_scalars(out);
+    }
+
+    #[inline]
+    fn derive_from_scalars(&mut self, out: &mut PublicKeys) {
+        self.has_xinvs = false;
         let ct = self.backend.mul == Mul::ConstantTime;
         self.dalek = ct && matches!(self.lanes, Lanes::Scalar);
         if self.dalek {
-            constant_time(&scalars, out, self.backend.compress);
+            constant_time(&self.scalars, out, self.backend.compress);
             for (o, s) in out.iter_mut().zip(self.signs.iter_mut()) {
                 *s = o[31] >> 7;
                 o[31] &= 0x7f;
             }
         } else {
-            self.simd(&scalars, out, ct);
+            self.simd(out, ct);
         }
-        // 秘密スカラーをメモリに残さない
-        zeroize::Zeroize::zeroize(scalars.as_flattened_mut());
     }
 
-    /// 直前の [`Deriver::public_keys_unsigned`] の `k` 番目の鍵の x の符号（0 か 1）。x = 分子 / 分母 の
-    /// 分母の逆元は、初めて聞かれたときに全部の鍵の分をまとめて計算する（逆元 1 回と掛け算 3 回ずつ。
-    /// 文字列が含まれそうな鍵の無い組では計算しない）
+    #[inline]
+    fn ensure_xinvs(&mut self) {
+        if !self.has_xinvs {
+            self.xinvs.copy_from_slice(&*self.xds);
+            Fe::batch_invert(&mut self.xinvs[..], &mut self.scratch);
+            self.has_xinvs = true;
+        }
+    }
+
+    /// 直前の [`Deriver::public_keys_unsigned`] または [`Deriver::public_keys_counter`] の `k` 番目の鍵の x の符号（0 か 1）
     pub fn sign(&mut self, k: usize) -> u8 {
         if self.dalek {
             return self.signs[k];
         }
-        let xinvs = self.xinvs.get_or_insert_with(|| {
-            let mut v = self.xds.clone();
-            Fe::batch_invert(&mut v[..], &mut self.scratch);
-            v
-        });
-        (self.xs[k] * xinvs[k]).to_bytes()[0] & 1
+        self.ensure_xinvs();
+        (self.xs[k] * self.xinvs[k]).to_bytes()[0] & 1
     }
 
-    /// 全シードの秘密スカラー
-    fn scalars(&self, seeds: &Seeds) -> Seeds {
-        let mut out: Seeds = [[0u8; 32]; BATCH];
+    /// 全シードの秘密スカラーを `self.scalars` に書き込む
+    fn fill_scalars(&mut self, seeds: &Seeds) {
+        let out = &mut *self.scalars;
         match self.lanes {
             #[cfg(all(target_arch = "x86_64", feature = "amx"))]
-            Lanes::Amx(a) => scalars_avx512(a.avx512(), seeds, &mut out),
+            Lanes::Amx(a) => scalars_avx512(a.avx512(), seeds, out),
             #[cfg(target_arch = "x86_64")]
-            Lanes::Ifma(i) => scalars_avx512(i.avx512(), seeds, &mut out),
+            Lanes::Ifma(i) => scalars_avx512(i.avx512(), seeds, out),
             #[cfg(target_arch = "x86_64")]
-            Lanes::Avx512(a) => scalars_avx512(a, seeds, &mut out),
+            Lanes::Avx512(a) => scalars_avx512(a, seeds, out),
             #[cfg(target_arch = "x86_64")]
             Lanes::Avx2(a) => {
                 for (o, s) in out
@@ -290,7 +359,7 @@ impl Deriver {
                     .iter_mut()
                     .zip(seeds.as_chunks::<4>().0)
                 {
-                    *o = crate::service::derive::sha512x4::prefixes(a, s).map(clamp_integer);
+                    *o = sha512x4::prefixes(a, s).map(clamp_integer);
                 }
             }
             Lanes::Scalar => {
@@ -299,39 +368,84 @@ impl Deriver {
                 }
             }
         }
-        out
     }
 
-    /// SIMD の倍算（`ct` なら定数時間の倍算 [`ct`]、そうでなければテーブルの倍算）。SIMD が無ければ
-    /// テーブルの倍算を1鍵ずつ（定数時間の倍算は [`constant_time`] で、ここには来ない）。
-    /// y の圧縮形式（符号のビットは 0）を `out` に、x の分子・分母を `xs`・`xds` に。
-    /// AVX-512 では、逆元と圧縮も8鍵ずつ同時に計算する（逆元を [`Compress::Each`] で 1 鍵ずつ計算するときは、
-    /// 比較用に1つずつ）。AVX2 は 4 レーンの乗算が1鍵ずつの乗算より何倍も遅く、逆元と圧縮は1つずつのほうが速い
-    fn simd(&mut self, scalars: &Seeds, out: &mut PublicKeys, ct: bool) {
-        let batch = self.backend.compress == Compress::Batch;
-        let (xs, xds) = (&mut self.xs, &mut self.xds);
+    /// [`CounterMid`] から `start..start+BATCH` の秘密スカラーを `self.scalars` に書き込む
+    fn fill_scalars_counter(&mut self, mid: &CounterMid, start: u64) {
+        let out = &mut *self.scalars;
         match self.lanes {
             #[cfg(all(target_arch = "x86_64", feature = "amx"))]
-            Lanes::Amx(a) if batch && ct => {
-                return avx512::f::mul_base_compress_ct(a.avx512(), scalars, out, xs, xds);
+            Lanes::Amx(a) => scalars_counter_avx512(a.avx512(), mid, start, out),
+            #[cfg(target_arch = "x86_64")]
+            Lanes::Ifma(i) => scalars_counter_avx512(i.avx512(), mid, start, out),
+            #[cfg(target_arch = "x86_64")]
+            Lanes::Avx512(a) => scalars_counter_avx512(a, mid, start, out),
+            #[cfg(target_arch = "x86_64")]
+            Lanes::Avx2(a) => {
+                for (g, o) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let idx = start.wrapping_add((4 * g) as u64);
+                    *o = sha512x4::prefixes_counter(a, mid, idx).map(clamp_integer);
+                }
+            }
+            Lanes::Scalar => {
+                for (k, o) in out.iter_mut().enumerate() {
+                    *o = clamp_integer(mid.prefix(start.wrapping_add(k as u64)));
+                }
+            }
+        }
+    }
+
+    /// SIMD（またはスカラーのテーブル）の倍算と圧縮
+    fn simd(&mut self, out: &mut PublicKeys, ct: bool) {
+        let batch = self.backend.compress == Compress::Batch;
+        let scalars = &*self.scalars;
+        let (xs, xds) = (&mut *self.xs, &mut *self.xds);
+        match (self.lanes, &mut self.simd_scratch) {
+            #[cfg(all(target_arch = "x86_64", feature = "amx"))]
+            (Lanes::Amx(a), SimdScratch::Avx512(acc)) if batch && ct => {
+                return avx512::f::mul_base_compress_ct(
+                    a.avx512(),
+                    scalars,
+                    &mut acc[..],
+                    out,
+                    xs,
+                    xds,
+                );
             }
             #[cfg(target_arch = "x86_64")]
-            Lanes::Ifma(i) if batch => {
+            (Lanes::Ifma(i), SimdScratch::Ifma(acc)) if batch => {
                 return match ct {
-                    true => avx512::ifma::mul_base_compress_ct(i, scalars, out, xs, xds),
-                    false => avx512::ifma::mul_base_compress(i, scalars, out, xs, xds),
+                    true => {
+                        avx512::ifma::mul_base_compress_ct(i, scalars, &mut acc[..], out, xs, xds)
+                    }
+                    false => {
+                        avx512::ifma::mul_base_compress(i, scalars, &mut acc[..], out, xs, xds)
+                    }
                 };
             }
             #[cfg(target_arch = "x86_64")]
-            Lanes::Avx512(a) if batch => {
+            (Lanes::Avx512(a), SimdScratch::Avx512(acc)) if batch => {
                 return match ct {
-                    true => avx512::f::mul_base_compress_ct(a, scalars, out, xs, xds),
-                    false => avx512::f::mul_base_compress(a, scalars, out, xs, xds),
+                    true => avx512::f::mul_base_compress_ct(a, scalars, &mut acc[..], out, xs, xds),
+                    false => avx512::f::mul_base_compress(a, scalars, &mut acc[..], out, xs, xds),
+                };
+            }
+            #[cfg(target_arch = "x86_64")]
+            (Lanes::Avx2(a), SimdScratch::Avx2(acc)) if batch => {
+                let (us, zs) = (&mut *self.us, &mut *self.zs);
+                return match ct {
+                    true => {
+                        CtTable4::get(a).mul_base_compress(a, scalars, acc, us, zs, xs, xds, out)
+                    }
+                    false => {
+                        Table4::get(a).mul_base_compress(a, scalars, acc, us, zs, xs, xds, out)
+                    }
                 };
             }
             _ => {}
         }
-        let points = &mut self.points;
+
+        let points = &mut *self.points;
         match (self.lanes, ct) {
             #[cfg(all(target_arch = "x86_64", feature = "amx"))]
             (Lanes::Amx(a), true) => avx512::f::mul_base_batch_ct(a.avx512(), scalars, points),
@@ -354,24 +468,46 @@ impl Deriver {
             }
             (Lanes::Scalar, false) => Table::get().mul_base_batch(scalars, points),
         }
-        // 最後の加算の分数の形: y = Y/Z、x = X/T
-        for (((p, z), x), xd) in self
-            .points
-            .iter()
-            .zip(&mut *self.zs)
-            .zip(&mut *self.xs)
-            .zip(&mut *self.xds)
-        {
-            *z = p.z;
-            *x = p.x;
-            *xd = p.t;
-        }
-        match self.backend.compress {
-            Compress::Batch => Fe::batch_invert(&mut self.zs[..], &mut self.scratch),
-            Compress::Each => self.zs.iter_mut().for_each(|z| *z = z.invert()),
-        }
-        for ((p, z_inv), o) in self.points.iter().zip(&*self.zs).zip(out) {
-            *o = comb::y_with_zinv(p, *z_inv);
+
+        if batch {
+            // points を1度だけ走査して xs, xds, zs と u = y * prod_z を作り、逆元1回で圧縮する
+            let mut prod_z = Fe::ONE;
+            for idx in 0..BATCH {
+                let p = &self.points[idx];
+                self.xs[idx] = p.x;
+                self.xds[idx] = p.t;
+                self.zs[idx] = p.z;
+                if idx == 0 {
+                    self.us[0] = p.y;
+                    prod_z = p.z;
+                } else {
+                    let next_prod = prod_z * p.z;
+                    self.us[idx] = p.y * prod_z;
+                    prod_z = next_prod;
+                }
+            }
+            let mut inv = prod_z.invert();
+            for idx in (1..BATCH).rev() {
+                let next_inv = inv * self.zs[idx];
+                out[idx] = (self.us[idx] * inv).to_bytes();
+                inv = next_inv;
+            }
+            out[0] = (self.us[0] * inv).to_bytes();
+        } else {
+            for (((p, z), x), xd) in self
+                .points
+                .iter()
+                .zip(&mut *self.zs)
+                .zip(&mut *self.xs)
+                .zip(&mut *self.xds)
+            {
+                *z = p.z.invert();
+                *x = p.x;
+                *xd = p.t;
+            }
+            for ((p, z_inv), o) in self.points.iter().zip(&*self.zs).zip(out) {
+                *o = comb::y_with_zinv(p, *z_inv);
+            }
         }
     }
 }
@@ -385,7 +521,16 @@ fn scalars_avx512(a: Avx512, seeds: &Seeds, out: &mut Seeds) {
         .iter_mut()
         .zip(seeds.as_chunks::<8>().0)
     {
-        *o = crate::service::derive::sha512x8::prefixes(a, s).map(clamp_integer);
+        *o = sha512x8::prefixes(a, s).map(clamp_integer);
+    }
+}
+
+/// [`CounterMid`] からの SHA-512 を AVX-512 で8通し番号ずつ
+#[cfg(target_arch = "x86_64")]
+fn scalars_counter_avx512(a: Avx512, mid: &CounterMid, start: u64, out: &mut Seeds) {
+    for (g, o) in out.as_chunks_mut::<8>().0.iter_mut().enumerate() {
+        let idx = start.wrapping_add((8 * g) as u64);
+        *o = sha512x8::prefixes_counter(a, mid, idx).map(clamp_integer);
     }
 }
 
@@ -410,14 +555,14 @@ fn constant_time(scalars: &Seeds, out: &mut PublicKeys, compress: Compress) {
 /// RFC 8032: SHA-512(seed) の前半32バイトをクランプしたものが秘密スカラー
 #[inline(always)]
 fn scalar(seed: &[u8; 32]) -> [u8; 32] {
-    let h = Sha512::digest(seed);
-    clamp_integer(*h.first_chunk().expect("SHA-512 は64バイト"))
+    clamp_integer(sha512::prefix(seed))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::VanityKey;
+    use crate::model::search::counter_seed;
     use crate::rfc8032::is_identity;
     use crate::rfc8032::point_compress;
     use crate::rfc8032::point_decompress;
@@ -431,6 +576,7 @@ mod tests {
     use rand::rngs::ChaCha20Rng;
     use rand::{Rng, SeedableRng};
     use rstest::{fixture, rstest};
+    use sha2::{Digest, Sha512};
     use similar_asserts::assert_eq;
     use std::array::from_fn;
 
@@ -449,7 +595,7 @@ mod tests {
                 Batch::Random(rng_seed) => {
                     let mut rng = ChaCha20Rng::seed_from_u64(rng_seed);
                     let mut s: Seeds = [[0u8; 32]; BATCH];
-                    s.iter_mut().for_each(|x| rng.fill_bytes(x));
+                    rng.fill_bytes(s.as_flattened_mut());
                     s
                 }
                 Batch::Same(seed) => [seed; BATCH],
@@ -497,6 +643,32 @@ mod tests {
         }
     }
 
+    /// `public_keys_counter`（CounterMid 経由）の結果が `counter_seed` + `public_keys` と全経路で完全一致する
+    #[rstest]
+    fn counter_batches_match_ed25519_dalek(
+        #[values(Mul::Table, Mul::ConstantTime)] mul: Mul,
+        #[values(Compress::Batch, Compress::Each)] compress: Compress,
+        #[values(Simd::Amx, Simd::Avx512Ifma, Simd::Avx512, Simd::Avx2, Simd::Off)] simd: Simd,
+    ) {
+        let mut base = [0x3cu8; 32];
+        base[24..].copy_from_slice(&(u64::MAX - 10).to_le_bytes());
+        let mid = CounterMid::new(&base);
+        let mut d = Deriver::new(Backend {
+            mul,
+            compress,
+            simd,
+        });
+        let start = 5u64;
+        let mut unsigned: PublicKeys = [[0u8; 32]; BATCH];
+        d.public_keys_counter(&mid, start, &mut unsigned);
+        for (i, u) in unsigned.iter().enumerate() {
+            let seed = counter_seed(&base, start.wrapping_add(i as u64));
+            let mut signed = *u;
+            signed[31] |= d.sign(i) << 7;
+            assert_eq!(&signed, VanityKey::from_seed(seed).public_bytes(), "#{i}");
+        }
+    }
+
     /// 計算方法の表示。SIMD は実際に使うもの（上限より下がったら下がったもの）。
     /// ALL は全部の組み合わせを1回ずつ、最後が BASELINE（全部なし）
     #[rstest]
@@ -520,7 +692,6 @@ mod tests {
     }
 
     /// 各 SIMD を「使える」と判定するのは、CPU がその命令セットに対応しているときだけ
-    /// （[`Simd::supported`] とは別に、命令セットの検出と直接比べる）
     #[cfg(target_arch = "x86_64")]
     #[rstest]
     fn simd_support_matches_cpu() {
@@ -593,8 +764,7 @@ mod tests {
         });
     }
 
-    /// RFC 8032 への準拠（正解は tests/support/ の独立実装）。公開鍵を作るすべての経路が Section 7.1 の
-    /// テストベクタどおりで、出力は Section 5.1.2 / 5.1.3 の正規の符号化・位数 L の点
+    /// RFC 8032 への準拠（正解は tests/support/ の独立実装）
     mod conformance {
         use super::*;
         use similar_asserts::assert_eq;
@@ -605,7 +775,6 @@ mod tests {
             out
         }
 
-        /// 残りの位置を埋めるシード（何でもよいが、テストごとに同じにする）
         #[fixture]
         fn filler_seeds() -> Seeds {
             from_fn(|i| [i as u8 ^ 0xa5; 32])
@@ -615,12 +784,6 @@ mod tests {
             vec(any::<[u8; 32]>(), BATCH).prop_map(|v| v.try_into().unwrap())
         }
 
-        // ===========================================================================
-        // RFC 8032 Section 7.1: 自前の高速版を含む、公開鍵を作る全経路がテストベクタどおり
-        // ===========================================================================
-
-        /// Deriver のバッチの指定の位置に入れても、テストベクタどおり。
-        /// 一括逆元は先頭・2番目・途中・末尾を通し、1鍵ずつの圧縮は先頭と末尾だけ
         #[rstest]
         #[case::table_batch_first(Mul::Table, Compress::Batch, 0)]
         #[case::table_batch_second(Mul::Table, Compress::Batch, 1)]
@@ -656,14 +819,12 @@ mod tests {
             );
         }
 
-        /// 書き出しに使う VanityKey（ed25519-dalek）もテストベクタどおり
         #[rstest]
         fn section_7_1_vanity_key(#[values("1", "2", "3", "1024", "SHA(abc)")] name: &str) {
             let v = vector(name);
             assert_eq!(*VanityKey::from_seed(v.secret).public_bytes(), v.public);
         }
 
-        /// 5本を1つのバッチに入れても、それぞれ正しい（一括逆元が混ざらない）
         #[rstest]
         fn section_7_1_all_vectors_in_one_batch(
             #[values(Mul::Table, Mul::ConstantTime)] mul: Mul,
@@ -689,12 +850,6 @@ mod tests {
             }
         }
 
-        // ===========================================================================
-        // RFC 8032 Section 5.1.2 / 5.1.3: 公開鍵は正規の符号化で、復号すると位数 L の点
-        // ===========================================================================
-
-        /// バッチ全体が ed25519-dalek と一致し、抜き出した1件は RFC 8032 の参照実装とも一致する。
-        /// （1バッチ 256 鍵なので、4通りの組み合わせ × 16 バッチ = 16,384 鍵を確かめる）
         #[rstest]
         fn implementations_agree(
             #[values(Mul::Table, Mul::ConstantTime)] mul: Mul,
@@ -727,8 +882,6 @@ mod tests {
             });
         }
 
-        /// 出力は Section 5.1.3 で復号でき、再符号化すると同じバイト列（正規形）、
-        /// しかも基点 B が生成する位数 L の部分群に入っている
         #[rstest]
         fn outputs_are_canonical_points_of_order_l(
             #[values(Mul::Table, Mul::ConstantTime)] mul: Mul,

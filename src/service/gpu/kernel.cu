@@ -236,22 +236,33 @@ DEV void sha512_round(u64 s[8], u64 wt, u64 kt) {
     s[3] = s[2]; s[2] = s[1]; s[1] = s[0]; s[0] = t1 + t2;
 }
 
+/// 32・64 ビットのバイト順反転（GPU では PRMT 1 命令）
+DEV u32 bswap32(u32 x) {
+#ifdef MEIKEY_CUDA
+    return __byte_perm(x, 0u, 0x0123u);
+#else
+    return (x >> 24) | ((x >> 8) & 0x0000ff00u) | ((x << 8) & 0x00ff0000u) | (x << 24);
+#endif
+}
+
+DEV u64 bswap64(u64 x) { return ((u64)bswap32((u32)x) << 32) | bswap32((u32)(x >> 32)); }
+
 /// 圧縮関数の出力の前半 32 バイト（状態 + IV）をクランプして秘密スカラーに
 DEV void sha512_finish(const u64 s[8], u8 out[32]) {
     UNROLL
     for (int i = 0; i < 4; i++) {
         u64 h = s[i] + SHA512_IV[i];
-        UNROLL
-        for (int k = 0; k < 8; k++) out[8 * i + k] = (u8)(h >> (56 - 8 * k));
+        put_le32(out + 8 * i, bswap32((u32)(h >> 32)));
+        put_le32(out + 8 * i + 4, bswap32((u32)h));
     }
     out[0] &= 248;
     out[31] &= 127;
     out[31] |= 64;
 }
 
-/// メッセージの語 w[0..4) から、ラウンド `from` 以降（状態 s はラウンド from の前のもの）を計算する。
-/// w16・w17 は 16・17 番目の語（前計算したもの。from が 0 なら使わずに計算する）
-DEV void sha512_rounds(u64 s[8], const u64 w4[4], int from, u64 w16, u64 w17, u8 out[32]) {
+/// メッセージの語 w4[0..4) から、ラウンド `from` 以降（状態 s はラウンド from の前のもの）を計算する。
+/// w16〜w19 は前計算した値（w18・w19 は w3 に依存しない定数部分。from が 0 なら使わずに計算する）
+DEV void sha512_rounds(u64 s[8], const u64 w4[4], int from, u64 w16, u64 w17, u64 w18, u64 w19, u8 out[32]) {
     u64 w[16];
     UNROLL
     for (int i = 0; i < 4; i++) w[i] = w4[i];
@@ -273,6 +284,12 @@ DEV void sha512_rounds(u64 s[8], const u64 w4[4], int from, u64 w16, u64 w17, u8
         } else if (t == 17 && from > 0) {
             wt = w17;
             w[1] = wt;
+        } else if (t == 18 && from > 0) {
+            wt = w18 + SIG0(w[3]);
+            w[2] = wt;
+        } else if (t == 19 && from > 0) {
+            wt = w19 + w[3];
+            w[3] = wt;
         } else {
             u64 w15 = w[(t + 1) & 15], w2 = w[(t + 14) & 15];
             wt = w[t & 15] + SIG0(w15) + w[(t + 9) & 15] + SIG1(w2);
@@ -299,53 +316,46 @@ DEV void secret_scalar(const u8 seed[32], u8 out[32]) {
     u64 s[8];
     UNROLL
     for (int i = 0; i < 8; i++) s[i] = SHA512_IV[i];
-    sha512_rounds(s, w4, 0, 0, 0, out);
+    sha512_rounds(s, w4, 0, 0, 0, 0, 0, out);
 }
 
 /// 低セキュリティモードで、どの鍵でも同じ部分の SHA-512（シードの前半 24 バイトはどの鍵でも同じで、
 /// 通し番号は最後の 8 バイト = メッセージの 4 語目にだけ入る）:
-/// ラウンド 0〜2 の後の状態、ラウンド 3 の t1 から w3 を除いたものと t2、メッセージの 16・17 番目の語
+/// ラウンド 0〜2 の後の状態、ラウンド 3 の t1 から w3 を除いたものと t2、メッセージの 16・17 番目の語と 18・19 番目の定数部分
 typedef struct {
     u64 s[8];
     u64 t1, t2;
-    u64 w[3];
-    u64 w16, w17;
+    u64 w16, w17, w18, w19;
 } ShaMid;
 
 DEV ShaMid sha512_mid(const u32 key[8]) {
     ShaMid m;
-    UNROLL
-    for (int i = 0; i < 3; i++) {
-        // シードの 8i〜8i+7 バイト目（key のリトルエンディアンの語 2i・2i+1）をビッグエンディアンで読む
-        u8 b[8];
-        put_le32(b, key[2 * i]);
-        put_le32(b + 4, key[2 * i + 1]);
-        m.w[i] = load_be64(b);
-    }
+    u64 w0 = ((u64)bswap32(key[0]) << 32) | bswap32(key[1]);
+    u64 w1 = ((u64)bswap32(key[2]) << 32) | bswap32(key[3]);
+    u64 w2 = ((u64)bswap32(key[4]) << 32) | bswap32(key[5]);
     UNROLL
     for (int i = 0; i < 8; i++) m.s[i] = SHA512_IV[i];
-    UNROLL
-    for (int t = 0; t < 3; t++) sha512_round(m.s, m.w[t], SHA512_K[t]);
+    sha512_round(m.s, w0, SHA512_K[0]);
+    sha512_round(m.s, w1, SHA512_K[1]);
+    sha512_round(m.s, w2, SHA512_K[2]);
     // ラウンド 3: t1 = h + Σ1(e) + Ch(e, f, g) + K[3] + w3、t2 = Σ0(a) + Maj(a, b, c)
     u64 S1 = ROTR64(m.s[4], 14) ^ ROTR64(m.s[4], 18) ^ ROTR64(m.s[4], 41);
     u64 ch = (m.s[4] & m.s[5]) ^ (~m.s[4] & m.s[6]);
     m.t1 = m.s[7] + S1 + ch + SHA512_K[3];
     u64 S0 = ROTR64(m.s[0], 28) ^ ROTR64(m.s[0], 34) ^ ROTR64(m.s[0], 39);
     m.t2 = S0 + ((m.s[0] & m.s[1]) ^ (m.s[0] & m.s[2]) ^ (m.s[1] & m.s[2]));
-    // w16 = σ1(w14) + w9 + σ0(w1) + w0、w17 = σ1(w15) + w10 + σ0(w2) + w1（w9・w10・w14 は 0、w15 は 256）
-    m.w16 = SIG0(m.w[1]) + m.w[0];
-    m.w17 = SIG1(256ull) + SIG0(m.w[2]) + m.w[1];
+    // w16〜w19 のうち w3 によらない部分をすべて前計算しておく（w[0..3] 自体もこれ以降は不要）
+    m.w16 = SIG0(w1) + w0;
+    m.w17 = SIG1(256ull) + SIG0(w2) + w1;
+    m.w18 = SIG1(m.w16) + w2;
+    m.w19 = SIG1(m.w17) + SIG0(0x8000000000000000ull);
     return m;
 }
 
 /// 低セキュリティモードの通し番号 `index` の秘密スカラー（`m` は sha512_mid(key)。counter_seed のシードの
 /// secret_scalar と同じ）
 DEV void secret_scalar_mid(const ShaMid& m, const u32 key[8], u64 index, u8 out[32]) {
-    u64 tail = counter_tail(key, index);
-    u8 b[8];
-    put_le32(b, (u32)tail);
-    put_le32(b + 4, (u32)(tail >> 32));
-    u64 w3 = load_be64(b);
+    u64 w3 = bswap64(counter_tail(key, index));
     u64 s[8];
     // ラウンド 3 は前計算の残りだけ
     u64 t1 = m.t1 + w3;
@@ -357,8 +367,8 @@ DEV void secret_scalar_mid(const ShaMid& m, const u32 key[8], u64 index, u8 out[
     s[5] = m.s[4];
     s[6] = m.s[5];
     s[7] = m.s[6];
-    u64 w4[4] = {m.w[0], m.w[1], m.w[2], w3};
-    sha512_rounds(s, w4, 4, m.w16, m.w17, out);
+    u64 w4[4] = {0, 0, 0, w3};
+    sha512_rounds(s, w4, 4, m.w16, m.w17, m.w18, m.w19, out);
 }
 
 /// 0 以上 2^256 未満の値（32 ビット × 8 語、リトルエンディアン）を、0 以上 p 未満に正規化したリトルエンディアン 32 バイトに
@@ -1399,6 +1409,22 @@ DEV fe fe_sub(const fe a, const fe b) {
     return fe_carry(r);
 }
 
+DEV fe f51_reduce(const u64 lo[9], const u64 hi[10]) {
+    // 定数を引いて列の値に（列 k の積の数は 5 - |k - 4|）。2^255 ≡ 19 で下に畳む
+    u64 c[10];
+    UNROLL
+    for (int k = 0; k < 10; k++) {
+        const u64 nl = k < 9 ? (u64)(5 - (k > 4 ? k - 4 : 4 - k)) : 0;
+        const u64 nh = k >= 1 ? (u64)(5 - (k - 1 > 4 ? k - 5 : 5 - k)) : 0;
+        u64 l = k < 9 ? lo[k] - nl * F51_BIAS_LO : 0;
+        c[k] = l + 2 * (hi[k] - nh * F51_BIAS_HI);
+    }
+    fe r;
+    UNROLL
+    for (int k = 0; k < 5; k++) r.v[k] = c[k] + 19 * c[k + 5];
+    return fe_carry(r);
+}
+
 DEV fe fe_mul(const fe a, const fe b) {
     double da[5], db[5];
     UNROLL
@@ -1422,23 +1448,35 @@ DEV fe fe_mul(const fe a, const fe b) {
             hi[i + j + 1] += f51_bits(t);
         }
     }
-    // 定数を引いて列の値に（列 k の積の数は 5 - |k - 4|）。2^255 ≡ 19 で下に畳む
-    u64 c[10];
-    UNROLL
-    for (int k = 0; k < 10; k++) {
-        const u64 nl = k < 9 ? (u64)(5 - (k > 4 ? k - 4 : 4 - k)) : 0;
-        const u64 nh = k >= 1 ? (u64)(5 - (k - 1 > 4 ? k - 5 : 5 - k)) : 0;
-        u64 l = k < 9 ? lo[k] - nl * F51_BIAS_LO : 0;
-        c[k] = l + 2 * (hi[k] - nh * F51_BIAS_HI);
-    }
-    fe r;
-    UNROLL
-    for (int k = 0; k < 5; k++) r.v[k] = c[k] + 19 * c[k + 5];
-    return fe_carry(r);
+    return f51_reduce(lo, hi);
 }
 
-/// 2 乗（同じ積は同じ計算なので、コンパイラが 15 個にまとめる）
-DEV fe fe_sq(const fe a) { return fe_mul(a, a); }
+/// 2 乗（i < j の 10 組は 1 回だけ計算して 2 倍足し、対角の 5 組と合わせて 15 組・FMA 30 回）
+DEV fe fe_sq(const fe a) {
+    double da[5];
+    UNROLL
+    for (int i = 0; i < 5; i++) da[i] = f51_to_double(a.v[i]);
+    u64 lo[9], hi[10];
+    UNROLL
+    for (int k = 0; k < 9; k++) lo[k] = 0;
+    UNROLL
+    for (int k = 0; k < 10; k++) hi[k] = 0;
+    UNROLL
+    for (int i = 0; i < 5; i++) {
+        double td = f51_top(da[i], da[i]);
+        double ld = f51_fma(da[i], da[i], f51_sub(F51_CS, td));
+        lo[2 * i] += f51_bits(ld);
+        hi[2 * i + 1] += f51_bits(td);
+        UNROLL
+        for (int j = i + 1; j < 5; j++) {
+            double t = f51_top(da[i], da[j]);
+            double l = f51_fma(da[i], da[j], f51_sub(F51_CS, t));
+            lo[i + j] += 2 * f51_bits(l);
+            hi[i + j + 1] += 2 * f51_bits(t);
+        }
+    }
+    return f51_reduce(lo, hi);
+}
 
 /// 32 ビット × 8 語（リトルエンディアン、2^255 未満）を 51 ビット × 5 リムに
 DEV fe fe_unpack(const u32 w[8]) {
@@ -1631,16 +1669,15 @@ DEV void add_niels_frac(const ext p, const niels q, fe* yn, fe* yd, fe* xn, fe* 
 // ---------------------------------------------------------------------------
 
 typedef struct {
-    /// m = s の 3〜253 ビット目
-    u64 m[4];
-    u32 w, rows, cols, i;
+    /// m = s の 3〜253 ビット目（1 桁取り出すごとに w ビット右へずらす）
+    u64 m0, m1, m2, m3;
+    u32 w, mask, rows, cols, i;
     i32 half, carry;
 } Digits;
 
 /// クランプ済みのスカラー s = 8·(2^251 + m) の桁を、幅 w で取り出す準備
 DEV Digits digits_of(const u8 s[32], u32 w) {
-    Digits g;
-    u64 words[5];
+    u64 words[4];
     UNROLL
     for (int i = 0; i < 4; i++) {
         u64 v = 0;
@@ -1648,11 +1685,13 @@ DEV Digits digits_of(const u8 s[32], u32 w) {
         for (int b = 7; b >= 0; b--) v = (v << 8) | s[8 * i + b];
         words[i] = v;
     }
-    words[4] = 0;
-    UNROLL
-    for (int i = 0; i < 4; i++) g.m[i] = words[i] >> 3 | words[i + 1] << 61;
-    g.m[3] &= (1ull << (M_BITS - 192)) - 1;
+    Digits g;
+    g.m0 = (words[0] >> 3) | (words[1] << 61);
+    g.m1 = (words[1] >> 3) | (words[2] << 61);
+    g.m2 = (words[2] >> 3) | (words[3] << 61);
+    g.m3 = (words[3] >> 3) & ((1ull << (M_BITS - 192)) - 1);
     g.w = w;
+    g.mask = (1u << w) - 1;
     g.rows = (M_BITS + w - 1) / w;
     g.cols = (1u << (w - 1)) + 1;
     g.half = 1 << (w - 1);
@@ -1661,42 +1700,40 @@ DEV Digits digits_of(const u8 s[32], u32 w) {
     return g;
 }
 
-DEV u64 digit_word(const Digits& g, u32 q) { return q == 0 ? g.m[0] : q == 1 ? g.m[1] : q == 2 ? g.m[2] : q == 3 ? g.m[3] : 0; }
-
 /// 次の桁（-2^(W-1)〜2^(W-1) - 1。最上位の桁だけ 0〜2^(W-1)）
 DEV i32 next_digit(Digits& g) {
-    u32 off = g.i * g.w, q = off >> 6, r = off & 63;
-    u64 bits = digit_word(g, q) >> r;
-    if (r != 0) bits |= digit_word(g, q + 1) << (64 - r);
-    i32 v = (i32)(bits & ((1ull << g.w) - 1)) + g.carry;
+    i32 v = (i32)((u32)g.m0 & g.mask) + g.carry;
+    u32 w = g.w, r = 64u - w;
+    g.m0 = (g.m0 >> w) | (g.m1 << r);
+    g.m1 = (g.m1 >> w) | (g.m2 << r);
+    g.m2 = (g.m2 >> w) | (g.m3 << r);
+    g.m3 >>= w;
     i32 d = v;
     if (g.i + 1 < g.rows) {
-        g.carry = (v + g.half) >> g.w;
-        d = v - (g.carry << g.w);
+        g.carry = (v + g.half) >> w;
+        d = v - (g.carry << w);
     }
     g.i++;
     return d;
 }
 
-/// 行数の上限（幅が最小のとき）
-#define MAX_ROWS ((M_BITS + MIN_W - 1) / MIN_W)
-
 /// 秘密スカラー s の s·B を、表の幅 w で計算する（最後の足し算は add_niels_frac の分数のまま）。
-/// 桁は先に全部取り出して（ローカルメモリに）置き、次の行の表の値を読み込み始めてから今の行を足す
+/// 桁はレジスタ上でずらしながら 1 つ先読みし、次の行の表の値を読み込み始めてから今の行を足す
 DEV void mul_base_frac(const u32* table, u32 w, const u8 s[32], fe* yn, fe* yd, fe* xn, fe* xd, bool want_x) {
     Digits g = digits_of(s, w);
     const u32 rows = g.rows, cols = g.cols;
-    i32 d[MAX_ROWS];
-    NO_UNROLL
-    for (u32 i = 0; i < rows; i++) d[i] = next_digit(g);
-    prefetch_entry(entry_at(table, 1, d[1], cols));
-    ext acc = to_extended(table_entry(table, 0, d[0], cols));
+    i32 d0 = next_digit(g);
+    i32 cur = next_digit(g);
+    prefetch_entry(entry_at(table, 1, cur, cols));
+    ext acc = to_extended(table_entry(table, 0, d0, cols));
     NO_UNROLL
     for (u32 row = 1; row + 1 < rows; row++) {
-        prefetch_entry(entry_at(table, row + 1, d[row + 1], cols));
-        acc = add_niels(acc, table_entry(table, row, d[row], cols), true);
+        i32 nxt = next_digit(g);
+        prefetch_entry(entry_at(table, row + 1, nxt, cols));
+        acc = add_niels(acc, table_entry(table, row, cur, cols), true);
+        cur = nxt;
     }
-    add_niels_frac(acc, table_entry(table, rows - 1, d[rows - 1], cols), yn, yd, xn, xd, want_x);
+    add_niels_frac(acc, table_entry(table, rows - 1, cur, cols), yn, yd, xn, xd, want_x);
 }
 
 // ---------------------------------------------------------------------------
@@ -1908,37 +1945,43 @@ DEV void scalar_at(const u32 key[8], u64 index, bool counter, const ShaMid& mid,
     }
 }
 
-/// 1スレッドの MEIKEY_BATCH 本の途中の値: y の分子・分母と、分母の積（pre[j] = 0〜j 本目の分母の積）
+/// 1スレッドの MEIKEY_BATCH 本の途中の値: u[j] = y[j]·(0〜j-1 本目の分母の積) と、分母 zs[j]
 typedef struct {
-    fe ys[MEIKEY_BATCH], zs[MEIKEY_BATCH], pre[MEIKEY_BATCH];
+    fe us[MEIKEY_BATCH], zs[MEIKEY_BATCH];
 } Batch;
 
-/// 通し番号 `first` から MEIKEY_BATCH 本の公開鍵の点を、y の分子・分母まで計算する（表の幅 w）
-DEV void batch_derive(Batch& b, const u32* table, u32 w, const u32 key[8], u64 first, bool counter,
-                      const ShaMid& mid) {
+/// 通し番号 `first` から MEIKEY_BATCH 本の公開鍵の点を計算して b に置き、全部の分母の積を返す（表の幅 w）
+DEV fe batch_derive(Batch& b, const u32* table, u32 w, const u32 key[8], u64 first, bool counter,
+                    const ShaMid& mid) {
     u32 block[16];
+    fe prod = {};
     NO_UNROLL
     for (int j = 0; j < MEIKEY_BATCH; j++) {
         u8 s[32];
         scalar_at(key, first + (u64)j, counter, mid, block, j == 0, s);
         fe yn, yd, xn, xd;
         mul_base_frac(table, w, s, &yn, &yd, &xn, &xd, false);
-        b.ys[j] = yn;
         b.zs[j] = yd;
-        b.pre[j] = j == 0 ? yd : fe_mul(b.pre[j - 1], yd);
+        if (j == 0) {
+            b.us[0] = yn;
+            prod = yd;
+        } else {
+            b.us[j] = fe_mul(yn, prod);
+            prod = fe_mul(prod, yd);
+        }
     }
+    return prod;
 }
 
-/// 全部の分母の積の逆元 `inv` から、後ろの鍵から順に 1/分母 を取り出して y を圧縮し（x の符号のビットは 0）、
+/// 全部の分母の積の逆元 `inv` から、後ろの鍵から順に y = us[j]·inv を圧縮し（x の符号のビットは 0）、
 /// 1本できるたびに f(j, pk) を呼ぶ
 template <class F>
 DEV void batch_each(const Batch& b, fe inv, F f) {
     NO_UNROLL
     for (int j = MEIKEY_BATCH - 1; j >= 0; j--) {
-        fe zinv = j == 0 ? inv : fe_mul(inv, b.pre[j - 1]);
-        if (j > 0) inv = fe_mul(inv, b.zs[j]);
         u8 pk[32];
-        fe_to_bytes(fe_mul(b.ys[j], zinv), pk);
+        fe_to_bytes(fe_mul(b.us[j], inv), pk);
+        if (j > 0) inv = fe_mul(inv, b.zs[j]);
         f(j, pk);
     }
 }
@@ -1988,9 +2031,8 @@ DEV void derive_batch(const u32* table, u32 w, const u32 key[8], u64 first, bool
 
 /// 探索のカーネル。スレッド gid（全 nthreads 本）は、1回に MEIKEY_BATCH 本を `iters` 回。
 /// 鍵の通し番号は base + ((it·nthreads + gid)·MEIKEY_BATCH + j)。分母の積はブロックの中の、ワープの同じ
-/// レーンの WARPS スレッドでまとめて逆元にする（ワープ 0 が計算し、その間ほかのワープは待つ。SM には
-/// ほかのブロックも載っているので、その間も計算は進む）。sink は、判定しないとき（ベンチマーク）に計算が
-/// 省かれないよう、各スレッドの結果の一部を書き出す先
+/// レーンの WARPS スレッドでまとめて逆元にする（ブロックごとに担当ワープを変え、SM のワープスケジューラに
+/// 分散させる）。sink は、判定しないとき（ベンチマーク）に計算が省かれないよう、各スレッドの結果の一部を書き出す先
 // 1 SM に 4 ブロック（512 スレッド）載るよう、レジスタを 128 本以内にする（足りない分は少しスピルする。
 // 制限しないと 160〜180 本になり、載るブロックが 2〜3 に減る）
 extern "C" __global__ void __launch_bounds__(MEIKEY_BLOCK, 4)
@@ -2018,13 +2060,14 @@ extern "C" __global__ void __launch_bounds__(MEIKEY_BLOCK, 4)
         // 止めるかはブロックでそろえる（ブロックの中で待ち合わせるので）
         if (stop_on_hit && __syncthreads_or(VOLATILE_LOAD64(result) != 0)) break;
         u64 first = base + ((u64)it * nthreads + gid) * MEIKEY_BATCH;
-        batch_derive(b, table, width, k, first, counter != 0, mid);
         // 2 組を交互に使う（次の回に書き込むのは、全員が前の回の値を読んだ後）。逆元を計算している間は、
         // もう 1 組は誰も読まないので、途中の積を置く場所にする
         fe* q = group[it & 1];
-        q[tid] = b.pre[MEIKEY_BATCH - 1];
+        q[tid] = batch_derive(b, table, width, k, first, counter != 0, mid);
         __syncthreads();
-        if (tid < 32) invert_strided(q, group[(it + 1) & 1], tid, 32, WARPS);
+        if ((tid >> 5) == (blockIdx.x & (WARPS - 1))) {
+            invert_strided(q, group[(it + 1) & 1], (int)(tid & 31), 32, WARPS);
+        }
         __syncthreads();
         report(batch_finish(b, q[tid], mt, &s), first, result);
     }
@@ -2047,10 +2090,11 @@ extern "C" __global__ void __launch_bounds__(MEIKEY_BLOCK, 4)
     if (tid == 0 && counter != 0) mid = sha512_mid(k);
     __syncthreads();
     Batch b;
-    batch_derive(b, table, width, k, first + gid * MEIKEY_BATCH, counter != 0, mid);
-    group[0][tid] = b.pre[MEIKEY_BATCH - 1];
+    group[0][tid] = batch_derive(b, table, width, k, first + gid * MEIKEY_BATCH, counter != 0, mid);
     __syncthreads();
-    if (tid < 32) invert_strided(group[0], group[1], tid, 32, WARPS);
+    if ((tid >> 5) == (blockIdx.x & (WARPS - 1))) {
+        invert_strided(group[0], group[1], (int)(tid & 31), 32, WARPS);
+    }
     __syncthreads();
     u8* o = out + gid * MEIKEY_BATCH * 32;
     batch_each(b, group[0][tid], [&](int j, const u8 pk[32]) {
@@ -2195,8 +2239,7 @@ extern "C" void TEST_FN(search)(u64 nthreads, const u32* table, u32 width, const
             if (stop_on_hit && VOLATILE_LOAD64(result) != 0) break;
             for (u64 t = 0; t < n; t++) {
                 first[t] = base + ((u64)it * nthreads + start + t) * MEIKEY_BATCH;
-                batch_derive(b[t], table, width, key, first[t], counter != 0, mid);
-                q[t] = b[t].pre[MEIKEY_BATCH - 1];
+                q[t] = batch_derive(b[t], table, width, key, first[t], counter != 0, mid);
             }
             for (u64 lane = 0; lane < 32 && lane < n; lane++) {
                 invert_strided(q.data(), scratch.data(), (int)lane, 32, (int)((n - lane + 31) / 32));
