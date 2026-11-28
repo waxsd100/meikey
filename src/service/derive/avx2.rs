@@ -4,25 +4,23 @@
 //! `Σ l[i]·2^⌈25.5·i⌉`）で表し、256 ビットレジスタの 64 ビットのレーン4つに、4鍵の同じリムを入れる。
 //! `vpmuludq`（32×32→64 ビットの乗算を4レーン同時）で、4鍵ぶんの乗算を1命令で進める。
 //! 隣り合う2リムを `l[2i] + l[2i+1]·2^26` とまとめると [`Fe`] の 51 ビットのリムになるので、
-//! 倍算が終わったら [`Extended`] に戻し、圧縮は今までどおり行う。
+//! 倍算が終わったら [`Fe`] に戻して圧縮する。
 //!
-//! [`Table4::mul_base_batch`] はテーブルのアクセス位置が秘密に依存する（定数時間ではない）ので、低セキュリティモード専用。
-//! [`CtTable4::mul_base_batch`] は定数時間の倍算（[`ct`]。表の行の全エントリを読み込み、並べ替え命令で選ぶ）で、
-//! 既定のモードで使う。
+//! [`Table4`] はテーブルのアクセス位置が秘密に依存する（定数時間ではない）ので、低セキュリティモード専用。
+//! [`CtTable4`] は定数時間の倍算（[`ct`]。表の行の全エントリを読み込み、`vpermd` の 8 レーンすべてを使って
+//! 8 鍵（4 鍵 × 2 組）を一度に選ぶ）で、既定のモードで使う。
 //!
 //! `#[target_feature]` の付いた関数は `#[inline(always)]` にできず、体演算が関数呼び出しのまま
-//! 残って遅くなる。そこで `#[target_feature]` は入口（[`Table4::mul_base_batch`] の中の safe な
-//! `#[target_feature] fn`）だけに付け、中で使う関数はすべて `#[inline(always)]` の `unsafe fn` にして
-//! 入口に展開させる。これらの `unsafe fn` は、AVX2 に対応した CPU でだけ呼ぶこと。
-//! `#[target_feature]` の無い関数の中では AVX2 の命令が unsafe なので、本体を `unsafe` ブロックで囲む
-//! （入口の中では命令そのものは safe で、`unsafe` が要るのは `unsafe fn` の呼び出しとポインタの読み書きだけ）。
+//! 残って遅くなる。そこで `#[target_feature]` は入口だけに付け、中で使う関数はすべて `#[inline(always)]` の
+//! `unsafe fn` にして入口に展開させる（クロージャは `#[target_feature]` を引き継がないため使わない）。
 
 #![expect(
     clippy::needless_range_loop,
     reason = "リムの添字の計算がそのまま式になるので、添字でループする"
 )]
 
-use crate::service::derive::comb::{COLS, Extended, ROWS, Table, signed_digits};
+use crate::service::derive::BATCH;
+use crate::service::derive::comb::{COLS, Extended, ROWS, Table, row0_xy2, signed_digits};
 use crate::service::derive::ct;
 use crate::service::derive::field::Fe;
 use std::arch::x86_64::*;
@@ -54,6 +52,17 @@ const P2: [u64; 10] = {
     p
 };
 
+/// 2p + 1 の各リム。マスク `m`（0 か -1）に対して `((2p + 1) & m) + (x ^ m)` で分岐・`vpblendvb` なしに `2p - x` を作る
+const P2_PLUS_1: [u64; 10] = {
+    let mut p = P2;
+    let mut i = 0;
+    while i < 10 {
+        p[i] += 1;
+        i += 1;
+    }
+    p
+};
+
 /// 51 ビット × 5 の正規化したリムを 25.5 ビット × 10 に分ける
 const fn split(l: [u64; 5]) -> [u64; 10] {
     let mut out = [0u64; 10];
@@ -76,18 +85,32 @@ const fn split(l: [u64; 5]) -> [u64; 10] {
 ///
 /// `mul` と `carry` の結果は 1.01 倍未満になる。
 #[derive(Clone, Copy)]
-struct Fe4([__m256i; 10]);
+pub(crate) struct Fe4([__m256i; 10]);
 
 /// 拡張座標 (X:Y:Z:T) の点を4つ
 #[derive(Clone, Copy)]
-struct Ext4 {
+pub(crate) struct Ext4 {
     x: Fe4,
     y: Fe4,
     z: Fe4,
     t: Fe4,
 }
 
-/// 加算用に前計算したアフィン点 (y+x, y-x, 2dxy) を4つ
+impl Ext4 {
+    /// 作業領域の初期化用のゼロ値
+    pub(crate) fn zeroed() -> Self {
+        // SAFETY: __m256i は全ビット 0 が有効な値
+        let z = Fe4(unsafe { std::mem::zeroed() });
+        Self {
+            x: z,
+            y: z,
+            z,
+            t: z,
+        }
+    }
+}
+
+/// 加算用に前計算したアフィン点 (y+x, y-x, 2dxy) を4つ（1 行目のみ 3 つ目は 2xy）
 #[derive(Clone, Copy)]
 struct Niels4 {
     ypx: Fe4,
@@ -122,132 +145,326 @@ unsafe fn add(a: &Fe4, b: &Fe4) -> Fe4 {
 #[inline(always)]
 unsafe fn sub(a: &Fe4, b: &Fe4) -> Fe4 {
     unsafe {
-        let p2 = splat(P2);
         let mut r = a.0;
         for i in 0..10 {
-            r[i] = _mm256_sub_epi64(_mm256_add_epi64(a.0[i], p2.0[i]), b.0[i]);
+            let p2 = _mm256_set1_epi64x(P2[i].cast_signed());
+            r[i] = _mm256_sub_epi64(_mm256_add_epi64(a.0[i], p2), b.0[i]);
         }
         Fe4(r)
     }
 }
 
-/// `mask` のレーンは a、それ以外は b
+/// マスク `neg`（負のレーンが全ビット 1、ほかが 0）のレーンだけ `2p - x` に反転する
 #[inline(always)]
-unsafe fn select_fe(mask: __m256i, a: &Fe4, b: &Fe4) -> Fe4 {
+unsafe fn neg_masked(x: &Fe4, neg: __m256i) -> Fe4 {
     unsafe {
-        let mut r = a.0;
+        let mut r = x.0;
         for i in 0..10 {
-            r[i] = _mm256_blendv_epi8(b.0[i], a.0[i], mask);
+            let p2p1 = _mm256_set1_epi64x(P2_PLUS_1[i].cast_signed());
+            r[i] = _mm256_add_epi64(_mm256_and_si256(neg, p2p1), _mm256_xor_si256(x.0[i], neg));
         }
         Fe4(r)
-    }
-}
-
-/// `c[k] += a·bs[k]`（a は k が偶数なら `a_even`、奇数なら `a_odd`）
-#[inline(always)]
-unsafe fn row(c: &mut [__m256i; 10], a_even: __m256i, a_odd: __m256i, bs: [__m256i; 10]) {
-    unsafe {
-        for k in 0..10usize {
-            let a = if k.is_multiple_of(2) { a_even } else { a_odd };
-            c[k] = _mm256_add_epi64(c[k], _mm256_mul_epu32(a, bs[k]));
-        }
     }
 }
 
 #[inline(always)]
 unsafe fn mul(a: &Fe4, b: &Fe4) -> Fe4 {
+    let mut out = std::mem::MaybeUninit::<Fe4>::uninit();
     unsafe {
-        let (a, b) = (&a.0, &b.0);
-        // 2^255 = 19 (mod p) なので、桁あふれ分は 19 倍して下に回す。
-        // 奇数番目のリムどうしの積は、桁の位置が半ビットずつずれるので 2 倍して合わせる。
-        // c[k] = Σ a[i]·b[k-i]（k-i < 0 なら b[k-i+10]·19）。ループだと展開されないので書き下す
-        let nineteen = _mm256_set1_epi64x(19);
-        let mut b19 = [_mm256_setzero_si256(); 10];
-        for j in 1..10 {
-            b19[j] = _mm256_mul_epu32(b[j], nineteen);
-        }
-        let mut a2 = [_mm256_setzero_si256(); 10];
-        for i in (1..10).step_by(2) {
-            a2[i] = _mm256_add_epi64(a[i], a[i]);
-        }
-        let mut c = [_mm256_setzero_si256(); 10];
-        row(
-            &mut c,
-            a[0],
-            a[0],
-            [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9]],
-        );
-        row(
-            &mut c,
-            a2[1],
-            a[1],
-            [b19[9], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8]],
-        );
-        row(
-            &mut c,
-            a[2],
-            a[2],
-            [
-                b19[8], b19[9], b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-            ],
-        );
-        row(
-            &mut c,
-            a2[3],
-            a[3],
-            [
-                b19[7], b19[8], b19[9], b[0], b[1], b[2], b[3], b[4], b[5], b[6],
-            ],
-        );
-        row(
-            &mut c,
-            a[4],
-            a[4],
-            [
-                b19[6], b19[7], b19[8], b19[9], b[0], b[1], b[2], b[3], b[4], b[5],
-            ],
-        );
-        row(
-            &mut c,
-            a2[5],
-            a[5],
-            [
-                b19[5], b19[6], b19[7], b19[8], b19[9], b[0], b[1], b[2], b[3], b[4],
-            ],
-        );
-        row(
-            &mut c,
-            a[6],
-            a[6],
-            [
-                b19[4], b19[5], b19[6], b19[7], b19[8], b19[9], b[0], b[1], b[2], b[3],
-            ],
-        );
-        row(
-            &mut c,
-            a2[7],
-            a[7],
-            [
-                b19[3], b19[4], b19[5], b19[6], b19[7], b19[8], b19[9], b[0], b[1], b[2],
-            ],
-        );
-        row(
-            &mut c,
-            a[8],
-            a[8],
-            [
-                b19[2], b19[3], b19[4], b19[5], b19[6], b19[7], b19[8], b19[9], b[0], b[1],
-            ],
-        );
-        row(
-            &mut c,
-            a2[9],
-            a[9],
-            [
-                b19[1], b19[2], b19[3], b19[4], b19[5], b19[6], b19[7], b19[8], b19[9], b[0],
-            ],
-        );
-        carry(c)
+        mul_avx2(out.as_mut_ptr().cast(), a, b);
+        out.assume_init()
+    }
+}
+
+/// 16 本の YMM レジスタに収めつつ L1 命令キャッシュ・DSB（µop キャッシュ）に常駐させるため、
+/// インライン展開を抑止し、右辺 `b[j]` はメモリオペランドとして `vpmuludq` に直接融合させる
+#[target_feature(enable = "avx2")]
+#[inline(never)]
+unsafe fn mul_avx2(out: *mut [__m256i; 10], a: &Fe4, b: &Fe4) {
+    let (a, b) = (&a.0, &b.0);
+    let nineteen = _mm256_set1_epi64x(19);
+
+    macro_rules! row_hi {
+        ($c0:ident, $c1:ident, $c2:ident, $c3:ident, $c4:ident, $ao:expr, $ae:expr, [$b0:expr, $b1:expr, $b2:expr, $b3:expr, $b4:expr]) => {
+            $c0 = _mm256_add_epi64($c0, _mm256_mul_epu32($ao, $b0));
+            $c1 = _mm256_add_epi64($c1, _mm256_mul_epu32($ae, $b1));
+            $c2 = _mm256_add_epi64($c2, _mm256_mul_epu32($ao, $b2));
+            $c3 = _mm256_add_epi64($c3, _mm256_mul_epu32($ae, $b3));
+            $c4 = _mm256_add_epi64($c4, _mm256_mul_epu32($ao, $b4));
+        };
+    }
+
+    macro_rules! row_lo {
+        ($c0:ident, $c1:ident, $c2:ident, $c3:ident, $c4:ident, $ae:expr, $ao:expr, [$b0:expr, $b1:expr, $b2:expr, $b3:expr, $b4:expr]) => {
+            $c0 = _mm256_add_epi64($c0, _mm256_mul_epu32($ae, $b0));
+            $c1 = _mm256_add_epi64($c1, _mm256_mul_epu32($ao, $b1));
+            $c2 = _mm256_add_epi64($c2, _mm256_mul_epu32($ae, $b2));
+            $c3 = _mm256_add_epi64($c3, _mm256_mul_epu32($ao, $b3));
+            $c4 = _mm256_add_epi64($c4, _mm256_mul_epu32($ae, $b4));
+        };
+    }
+
+    // 後半 c[5..10]: i = 0..=5 は b19 を使わず、i = 6..=9 で b19[9..=6] だけを作って次の前半へ引き継ぐ
+    let a0 = a[0];
+    let mut ch0 = _mm256_mul_epu32(a0, b[5]);
+    let mut ch1 = _mm256_mul_epu32(a0, b[6]);
+    let mut ch2 = _mm256_mul_epu32(a0, b[7]);
+    let mut ch3 = _mm256_mul_epu32(a0, b[8]);
+    let mut ch4 = _mm256_mul_epu32(a0, b[9]);
+
+    let a1 = a[1];
+    let a1_2 = _mm256_add_epi64(a1, a1);
+    row_hi!(
+        ch0,
+        ch1,
+        ch2,
+        ch3,
+        ch4,
+        a1,
+        a1_2,
+        [b[4], b[5], b[6], b[7], b[8]]
+    );
+    let a2 = a[2];
+    row_hi!(
+        ch0,
+        ch1,
+        ch2,
+        ch3,
+        ch4,
+        a2,
+        a2,
+        [b[3], b[4], b[5], b[6], b[7]]
+    );
+    let a3 = a[3];
+    let a3_2 = _mm256_add_epi64(a3, a3);
+    row_hi!(
+        ch0,
+        ch1,
+        ch2,
+        ch3,
+        ch4,
+        a3,
+        a3_2,
+        [b[2], b[3], b[4], b[5], b[6]]
+    );
+    let a4 = a[4];
+    row_hi!(
+        ch0,
+        ch1,
+        ch2,
+        ch3,
+        ch4,
+        a4,
+        a4,
+        [b[1], b[2], b[3], b[4], b[5]]
+    );
+    let a5 = a[5];
+    let a5_2 = _mm256_add_epi64(a5, a5);
+    row_hi!(
+        ch0,
+        ch1,
+        ch2,
+        ch3,
+        ch4,
+        a5,
+        a5_2,
+        [b[0], b[1], b[2], b[3], b[4]]
+    );
+
+    let b19_9 = _mm256_mul_epu32(b[9], nineteen);
+    let a6 = a[6];
+    row_hi!(
+        ch0,
+        ch1,
+        ch2,
+        ch3,
+        ch4,
+        a6,
+        a6,
+        [b19_9, b[0], b[1], b[2], b[3]]
+    );
+    let b19_8 = _mm256_mul_epu32(b[8], nineteen);
+    let a7 = a[7];
+    let a7_2 = _mm256_add_epi64(a7, a7);
+    row_hi!(
+        ch0,
+        ch1,
+        ch2,
+        ch3,
+        ch4,
+        a7,
+        a7_2,
+        [b19_8, b19_9, b[0], b[1], b[2]]
+    );
+    let b19_7 = _mm256_mul_epu32(b[7], nineteen);
+    let a8 = a[8];
+    row_hi!(
+        ch0,
+        ch1,
+        ch2,
+        ch3,
+        ch4,
+        a8,
+        a8,
+        [b19_7, b19_8, b19_9, b[0], b[1]]
+    );
+    let b19_6 = _mm256_mul_epu32(b[6], nineteen);
+    let a9 = a[9];
+    let a9_2 = _mm256_add_epi64(a9, a9);
+    row_hi!(
+        ch0,
+        ch1,
+        ch2,
+        ch3,
+        ch4,
+        a9,
+        a9_2,
+        [b19_6, b19_7, b19_8, b19_9, b[0]]
+    );
+
+    // ch0..ch4 を一旦 out[5..10]（L1D 上の出力先）に退避して 5 本の YMM を前半用に空ける
+    unsafe {
+        let out_ptr = out.cast::<__m256i>();
+        out_ptr.add(5).write(ch0);
+        out_ptr.add(6).write(ch1);
+        out_ptr.add(7).write(ch2);
+        out_ptr.add(8).write(ch3);
+        out_ptr.add(9).write(ch4);
+    }
+
+    // 前半 c[0..5]
+    let a0 = a[0];
+    let mut cl0 = _mm256_mul_epu32(a0, b[0]);
+    let mut cl1 = _mm256_mul_epu32(a0, b[1]);
+    let mut cl2 = _mm256_mul_epu32(a0, b[2]);
+    let mut cl3 = _mm256_mul_epu32(a0, b[3]);
+    let mut cl4 = _mm256_mul_epu32(a0, b[4]);
+
+    let a1 = a[1];
+    let a1_2 = _mm256_add_epi64(a1, a1);
+    row_lo!(
+        cl0,
+        cl1,
+        cl2,
+        cl3,
+        cl4,
+        a1_2,
+        a1,
+        [b19_9, b[0], b[1], b[2], b[3]]
+    );
+    let a2 = a[2];
+    row_lo!(
+        cl0,
+        cl1,
+        cl2,
+        cl3,
+        cl4,
+        a2,
+        a2,
+        [b19_8, b19_9, b[0], b[1], b[2]]
+    );
+    let a3 = a[3];
+    let a3_2 = _mm256_add_epi64(a3, a3);
+    row_lo!(
+        cl0,
+        cl1,
+        cl2,
+        cl3,
+        cl4,
+        a3_2,
+        a3,
+        [b19_7, b19_8, b19_9, b[0], b[1]]
+    );
+    let a4 = a[4];
+    row_lo!(
+        cl0,
+        cl1,
+        cl2,
+        cl3,
+        cl4,
+        a4,
+        a4,
+        [b19_6, b19_7, b19_8, b19_9, b[0]]
+    );
+    let b19_5 = _mm256_mul_epu32(b[5], nineteen);
+    let a5 = a[5];
+    let a5_2 = _mm256_add_epi64(a5, a5);
+    row_lo!(
+        cl0,
+        cl1,
+        cl2,
+        cl3,
+        cl4,
+        a5_2,
+        a5,
+        [b19_5, b19_6, b19_7, b19_8, b19_9]
+    );
+    let b19_4 = _mm256_mul_epu32(b[4], nineteen);
+    let a6 = a[6];
+    row_lo!(
+        cl0,
+        cl1,
+        cl2,
+        cl3,
+        cl4,
+        a6,
+        a6,
+        [b19_4, b19_5, b19_6, b19_7, b19_8]
+    );
+    let b19_3 = _mm256_mul_epu32(b[3], nineteen);
+    let a7 = a[7];
+    let a7_2 = _mm256_add_epi64(a7, a7);
+    row_lo!(
+        cl0,
+        cl1,
+        cl2,
+        cl3,
+        cl4,
+        a7_2,
+        a7,
+        [b19_3, b19_4, b19_5, b19_6, b19_7]
+    );
+    let b19_2 = _mm256_mul_epu32(b[2], nineteen);
+    let a8 = a[8];
+    row_lo!(
+        cl0,
+        cl1,
+        cl2,
+        cl3,
+        cl4,
+        a8,
+        a8,
+        [b19_2, b19_3, b19_4, b19_5, b19_6]
+    );
+    let b19_1 = _mm256_mul_epu32(b[1], nineteen);
+    let a9 = a[9];
+    let a9_2 = _mm256_add_epi64(a9, a9);
+    row_lo!(
+        cl0,
+        cl1,
+        cl2,
+        cl3,
+        cl4,
+        a9_2,
+        a9,
+        [b19_1, b19_2, b19_3, b19_4, b19_5]
+    );
+
+    unsafe {
+        let out_ptr = out.cast::<__m256i>();
+        let r = carry([
+            cl0,
+            cl1,
+            cl2,
+            cl3,
+            cl4,
+            out_ptr.add(5).read(),
+            out_ptr.add(6).read(),
+            out_ptr.add(7).read(),
+            out_ptr.add(8).read(),
+            out_ptr.add(9).read(),
+        ]);
+        out.write(r.0);
     }
 }
 
@@ -292,43 +509,40 @@ unsafe fn carry_step(c: &mut [__m256i; 10], k: usize) {
     }
 }
 
-/// 拡張座標に（[`crate::service::derive::comb`] の `Niels::to_extended` と同じ。X, Y は次の加算に渡すため繰り上げておく）
+/// 1 行目の点（3 つ目が 2xy）を拡張座標にする（乗算 0 回: X = 2x, Y = 2y, Z = 2, T = 2xy）
 #[inline(always)]
 unsafe fn to_extended(n: &Niels4) -> Ext4 {
     unsafe {
         const TWO: [u64; 10] = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-        // 1/2
-        const INV2: [u64; 10] = split([
-            2251799813685239,
-            2251799813685247,
-            2251799813685247,
-            2251799813685247,
-            1125899906842623,
-        ]);
         let x = carry(sub(&n.ypx, &n.ymx).0);
         let y = carry(add(&n.ypx, &n.ymx).0);
-        let t = mul(&mul(&x, &y), &splat(INV2));
         Ext4 {
             x,
             y,
             z: splat(TWO),
-            t,
+            t: carry(n.xy2d.0),
         }
     }
 }
 
 /// 拡張座標 + アフィン点（[`crate::service::derive::comb`] の `add_niels_impl` と同じ式）。`WITH_T` が false なら
-/// 最後の加算で、結果は分数の形（y = Y/Z、x = X/T。各値は `carry` の結果）。
-/// 入力の X, Y, Z, T は 1.01 倍未満（`mul` か `carry` の結果）、`q` は正規化した値か、その符号反転
+/// 最後の加算で、結果は分数の形（y = Y/Z、x = X/T。各値は `carry` の結果）
 #[inline(always)]
 unsafe fn add_niels<const WITH_T: bool>(p: &Ext4, q: &Niels4) -> Ext4 {
     unsafe {
         let pp = mul(&add(&p.y, &p.x), &q.ypx); // 2.02 倍 × 1 倍
         let mm = mul(&sub(&p.y, &p.x), &q.ymx); // 3.01 倍 × 1 倍
         let txy = mul(&p.t, &q.xy2d); // 1.01 倍 × 2 倍
-        let z2 = add(&p.z, &p.z);
-        let (x, y) = (sub(&pp, &mm), add(&pp, &mm)); // 3.01 倍, 2.02 倍
-        let (z, t) = (add(&z2, &txy), sub(&z2, &txy)); // 3.03 倍, 4.02 倍
+        finish_add_niels::<WITH_T>(&pp, &mm, &p.z, &txy)
+    }
+}
+
+#[inline(always)]
+unsafe fn finish_add_niels<const WITH_T: bool>(pp: &Fe4, mm: &Fe4, pz: &Fe4, txy: &Fe4) -> Ext4 {
+    unsafe {
+        let z2 = add(pz, pz);
+        let (x, y) = (sub(pp, mm), add(pp, mm)); // 3.01 倍, 2.02 倍
+        let (z, t) = (add(&z2, txy), sub(&z2, txy)); // 3.03 倍, 4.02 倍
         if !WITH_T {
             // 最後の加算: 分数の形（y = Y/Z、x = X/T。comb の add_niels_last と同じ）。掛け算 3 回で済む
             return Ext4 {
@@ -342,34 +556,48 @@ unsafe fn add_niels<const WITH_T: bool>(p: &Ext4, q: &Niels4) -> Ext4 {
             x: mul(&t, &x),
             y: mul(&y, &z),
             z: mul(&t, &z),
-            t: mul(&x, &y),
+            t: mul(&y, &x),
         }
     }
 }
 
 /// 4レーンを [`Fe`] 4つに（隣り合う2リムをまとめて 51 ビットのリムにする）
+#[inline(always)]
 fn lanes(f: &Fe4) -> [Fe; 4] {
     // SAFETY: __m256i と [u64; 4] は同じ大きさで、どんなビット列も有効な値
-    let l =
-        f.0.map(|v| unsafe { std::mem::transmute::<__m256i, [u64; 4]>(v) });
-    std::array::from_fn(|k| {
-        Fe(std::array::from_fn(|i| {
-            l[2 * i][k] + (l[2 * i + 1][k] << 26)
-        }))
-    })
+    let l: [[u64; 4]; 10] = unsafe { std::mem::transmute(f.0) };
+    let mut out = [Fe::ZERO; 4];
+    for k in 0..4 {
+        out[k] = Fe([
+            l[0][k] + (l[1][k] << 26),
+            l[2][k] + (l[3][k] << 26),
+            l[4][k] + (l[5][k] << 26),
+            l[6][k] + (l[7][k] << 26),
+            l[8][k] + (l[9][k] << 26),
+        ]);
+    }
+    out
 }
 
-/// テーブルの1エントリ: y+x, y-x, 2dxy の 25.5 ビットのリム（各10個）と未使用の2個。
-/// 16 バイトずつ読むので、64 バイト境界にそろえた 128 バイトにしている
+/// テーブルの1エントリ: y+x, y-x, 2dxy（1 行目のみ 2xy）の 25.5 ビットのリム（各10個）と未使用の2個。
+/// 64 バイト境界にそろえた 128 バイト（キャッシュライン2本）にする
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]
 struct Entry([u32; 32]);
 
+fn pack_entry(entry: [Fe; 3]) -> Entry {
+    let mut e = Entry([0; 32]);
+    for (f, fe) in entry.into_iter().enumerate() {
+        for (dst, src) in e.0[10 * f..10 * f + 10].iter_mut().zip(split(fe.reduce())) {
+            *dst = src as u32;
+        }
+    }
+    e
+}
+
 /// [`Table`] と同じ値を 25.5 ビットのリムで持つテーブル（W = 12 で約 5.8MB）
 pub struct Table4 {
-    entries: Box<[Entry]>,
-    /// 1行のエントリ数
-    cols: usize,
+    entries: Box<[[Entry; COLS]; ROWS]>,
 }
 
 impl Table4 {
@@ -382,29 +610,25 @@ impl Table4 {
     fn build() -> Table4 {
         // 51 ビット版は変換にだけ使って捨てる（AVX2 を使うときは要らないので、共有のものは作らない）
         let table = Table::build();
-        Table4::pack(
-            (0..ROWS * COLS).map(|n| table.entry(n / COLS, n % COLS)),
-            COLS,
-        )
-    }
-
-    fn pack(entries: impl Iterator<Item = [Fe; 3]>, cols: usize) -> Table4 {
-        let entries = entries
-            .map(|entry| {
-                let mut e = Entry([0; 32]);
-                for (f, fe) in entry.into_iter().enumerate() {
-                    for (dst, src) in e.0[10 * f..10 * f + 10].iter_mut().zip(split(fe.reduce())) {
-                        *dst = src as u32;
-                    }
+        let mut entries: Box<[[Entry; COLS]; ROWS]> = vec![[Entry([0; 32]); COLS]; ROWS]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+        for (i, row) in entries.iter_mut().enumerate() {
+            for (k, dst) in row.iter_mut().enumerate() {
+                let mut entry = table.entry(i, k);
+                if i == 0 {
+                    entry[2] = row0_xy2(entry[0], entry[1]);
                 }
-                e
-            })
-            .collect();
-        Table4 { entries, cols }
+                *dst = pack_entry(entry);
+            }
+        }
+        Table4 { entries }
     }
 
-    fn row(&self, i: usize) -> &[Entry] {
-        &self.entries[i * self.cols..(i + 1) * self.cols]
+    #[inline(always)]
+    fn row(&self, i: usize) -> &[Entry; COLS] {
+        &self.entries[i]
     }
 
     /// [`Table::mul_base_batch`] と同じ計算を、4鍵ずつ AVX2 で（`N` は 4 の倍数）
@@ -415,117 +639,287 @@ impl Table4 {
         out: &mut [Extended; N],
     ) {
         let _ = avx2;
+        let mut acc = vec![Ext4::zeroed(); N / 4];
         // SAFETY: Avx2 があるので、CPU は AVX2 に対応している
-        unsafe { self.mul_base_batch_avx2(scalars, out) }
+        unsafe { self.mul_base_batch_avx2(scalars, &mut acc, out) }
     }
 
     #[target_feature(enable = "avx2")]
     fn mul_base_batch_avx2<const N: usize>(
         &self,
         scalars: &[[u8; 32]; N],
+        acc: &mut [Ext4],
         out: &mut [Extended; N],
     ) {
-        for (p, o) in self
-            .points_avx2(scalars)
-            .iter()
-            .zip(out.as_chunks_mut::<4>().0)
-        {
-            let (x, y, z, t) = (lanes(&p.x), lanes(&p.y), lanes(&p.z), lanes(&p.t));
-            for k in 0..4 {
-                o[k] = Extended {
-                    x: x[k],
-                    y: y[k],
-                    z: z[k],
-                    t: t[k],
-                };
+        let last = unsafe { self.accumulate_until_last(scalars, acc) };
+        let row = self.row(ROWS - 1);
+        for g in 0..N / 4 {
+            unsafe {
+                if g + 1 < N / 4 {
+                    prefetch(row, &last.as_chunks::<4>().0[g + 1]);
+                }
+                let p = gather_add_niels::<false>(&acc[g], row, &last.as_chunks::<4>().0[g]);
+                let (x, y, z, t) = (lanes(&p.x), lanes(&p.y), lanes(&p.z), lanes(&p.t));
+                for k in 0..4 {
+                    out[4 * g + k] = Extended {
+                        x: x[k],
+                        y: y[k],
+                        z: z[k],
+                        t: t[k],
+                    };
+                }
             }
         }
     }
 
-    /// 4鍵ずつの組の点（最後の加算まで。T は計算しない）
+    /// [`BATCH`] 鍵の倍算から Montgomery 一括逆元・y の圧縮までを一気に行う（アロケーションなし）
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Deriver の事前確保バッファをそのまま渡すため"
+    )]
+    pub(crate) fn mul_base_compress(
+        &self,
+        avx2: Avx2,
+        scalars: &[[u8; 32]; BATCH],
+        acc: &mut [Ext4; BATCH / 4],
+        us: &mut [Fe; BATCH],
+        zs: &mut [Fe; BATCH],
+        xs: &mut [Fe; BATCH],
+        xds: &mut [Fe; BATCH],
+        out: &mut [[u8; 32]; BATCH],
+    ) {
+        let _ = avx2;
+        // SAFETY: Avx2 があるので、CPU は AVX2 に対応している
+        unsafe { self.mul_base_compress_avx2(scalars, acc, us, zs, xs, xds, out) }
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Deriver の事前確保バッファをそのまま渡すため"
+    )]
     #[target_feature(enable = "avx2")]
-    fn points_avx2<const N: usize>(&self, scalars: &[[u8; 32]; N]) -> Vec<Ext4> {
-        const { assert!(N.is_multiple_of(4)) };
-        // digits[i][k] = k 番目の鍵の i 桁目
-        let mut digits = [[0i16; N]; ROWS];
-        for (k, s) in scalars.iter().enumerate() {
-            for (i, d) in signed_digits(s).into_iter().enumerate() {
-                digits[i][k] = d;
-            }
-        }
-        // SAFETY: この関数は AVX2 を有効にしてコンパイルされ、AVX2 に対応した CPU でだけ呼ばれる
-        unsafe {
-            // 次の4鍵が使う表の値を先に読み始めておく。表は L2 に収まらず、1回の加算は数百サイクル
-            // かかるので、1つ先を読んでおけば待ち時間を計算に重ねられる
-            let prefetch_next = |i: usize, g: usize| {
-                let (i, g) = if g + 1 < N / 4 {
-                    (i, g + 1)
-                } else {
-                    (i + 1, 0)
-                };
-                if i < ROWS {
-                    prefetch(self.row(i), &digits[i].as_chunks::<4>().0[g]);
+    fn mul_base_compress_avx2(
+        &self,
+        scalars: &[[u8; 32]; BATCH],
+        acc: &mut [Ext4; BATCH / 4],
+        us: &mut [Fe; BATCH],
+        zs: &mut [Fe; BATCH],
+        xs: &mut [Fe; BATCH],
+        xds: &mut [Fe; BATCH],
+        out: &mut [[u8; 32]; BATCH],
+    ) {
+        let last = unsafe { self.accumulate_until_last(scalars, acc) };
+        let row = self.row(ROWS - 1);
+        let last_chunks = last.as_chunks::<4>().0;
+        let mut prod_z = Fe::ONE;
+        for g in 0..BATCH / 4 {
+            let p = unsafe {
+                if g + 1 < BATCH / 4 {
+                    prefetch(row, &last_chunks[g + 1]);
                 }
+                gather_add_niels::<false>(&acc[g], row, &last_chunks[g])
             };
-            // 1行目は単位元への加算なので、表の値をそのまま座標にする
-            let mut acc: Vec<Ext4> = Vec::with_capacity(N / 4);
-            let row = self.row(0);
-            for (g, d) in digits[0].as_chunks::<4>().0.iter().enumerate() {
-                prefetch_next(0, g);
-                acc.push(to_extended(&gather(row, d)));
-            }
-            // 桁が 0 のレーンは単位元（表の0列目）を足す。4レーンまとめて計算するので飛ばさない
-            for (i, ds) in digits.iter().enumerate().take(ROWS - 1).skip(1) {
-                let row = self.row(i);
-                for (g, (a, d)) in acc.iter_mut().zip(ds.as_chunks::<4>().0).enumerate() {
-                    prefetch_next(i, g);
-                    *a = add_niels::<true>(a, &gather(row, d));
+            store_group_for_compress(g, &p, &mut prod_z, us, zs, xs, xds);
+        }
+        finish_compress_batch(prod_z, us, zs, out);
+    }
+
+    #[inline(always)]
+    unsafe fn accumulate_until_last<const N: usize>(
+        &self,
+        scalars: &[[u8; 32]; N],
+        acc: &mut [Ext4],
+    ) -> [i16; N] {
+        unsafe {
+            const { assert!(N > 0 && N.is_multiple_of(4)) };
+            let mut digits = std::mem::MaybeUninit::<[[i16; N]; ROWS]>::uninit();
+            let digits_ptr = digits.as_mut_ptr().cast::<[i16; N]>();
+            for (k, s) in scalars.iter().enumerate() {
+                let ds = signed_digits(s);
+                for i in 0..ROWS {
+                    (*digits_ptr.add(i)).as_mut_ptr().add(k).write(ds[i]);
                 }
             }
-            let row = self.row(ROWS - 1);
-            let last = digits[ROWS - 1].as_chunks::<4>().0;
-            for (g, (a, d)) in acc.iter_mut().zip(last).enumerate() {
-                prefetch_next(ROWS - 1, g);
-                *a = add_niels::<false>(a, &gather(row, d));
+            let digits = digits.assume_init_ref();
+            let groups = N / 4;
+            let row0 = self.row(0);
+            let ds0 = digits[0].as_chunks::<4>().0;
+            for g in 0..groups {
+                if g + 1 < groups {
+                    prefetch(row0, &ds0[g + 1]);
+                } else {
+                    prefetch(self.row(1), &digits[1].as_chunks::<4>().0[0]);
+                }
+                acc[g] = gather_to_extended(row0, &ds0[g]);
             }
-            acc
+            for i in 1..ROWS - 1 {
+                let row = self.row(i);
+                let ds = digits[i].as_chunks::<4>().0;
+                for g in 0..groups {
+                    if g + 1 < groups {
+                        prefetch(row, &ds[g + 1]);
+                    } else {
+                        prefetch(self.row(i + 1), &digits[i + 1].as_chunks::<4>().0[0]);
+                    }
+                    acc[g] = gather_add_niels::<true>(&acc[g], row, &ds[g]);
+                }
+            }
+            digits[ROWS - 1]
         }
     }
 }
 
-/// 4鍵ぶんの表の値 `d[k] * 2^(W*i) * B` を引き、レーンにそろえる（負の桁は符号を反転する）
+/// 最後の加算の結果 `p` から `xs`, `xds`, `zs` を書き出しつつ、Montgomery の前方積 `prod_z` と `u = y * prod_z` を更新する
 #[inline(always)]
-unsafe fn gather(row: &[Entry], d: &[i16; 4]) -> Niels4 {
-    unsafe {
-        let e = d.map(|x| &row[usize::from(x.unsigned_abs())].0);
-        // 各エントリの4リムずつを 64 ビットに広げて読み、4×4 を転置してレーンにそろえる
-        let mut l = [_mm256_setzero_si256(); 32];
-        for q in 0..8 {
-            let v = [
-                load4(e[0], q),
-                load4(e[1], q),
-                load4(e[2], q),
-                load4(e[3], q),
-            ];
-            let (t0, t1) = (
-                _mm256_unpacklo_epi64(v[0], v[1]),
-                _mm256_unpackhi_epi64(v[0], v[1]),
-            );
-            let (t2, t3) = (
-                _mm256_unpacklo_epi64(v[2], v[3]),
-                _mm256_unpackhi_epi64(v[2], v[3]),
-            );
-            l[4 * q] = _mm256_permute2x128_si256::<0x20>(t0, t2);
-            l[4 * q + 1] = _mm256_permute2x128_si256::<0x20>(t1, t3);
-            l[4 * q + 2] = _mm256_permute2x128_si256::<0x31>(t0, t2);
-            l[4 * q + 3] = _mm256_permute2x128_si256::<0x31>(t1, t3);
+fn store_group_for_compress(
+    g: usize,
+    p: &Ext4,
+    prod_z: &mut Fe,
+    us: &mut [Fe; BATCH],
+    zs: &mut [Fe; BATCH],
+    xs: &mut [Fe; BATCH],
+    xds: &mut [Fe; BATCH],
+) {
+    let (x, y, z, t) = (lanes(&p.x), lanes(&p.y), lanes(&p.z), lanes(&p.t));
+    for k in 0..4 {
+        let idx = 4 * g + k;
+        xs[idx] = x[k];
+        xds[idx] = t[k];
+        zs[idx] = z[k];
+        if idx == 0 {
+            us[0] = y[0];
+            *prod_z = z[0];
+        } else {
+            let next_prod = *prod_z * z[k];
+            us[idx] = y[k] * *prod_z;
+            *prod_z = next_prod;
         }
-        niels(&l, d)
     }
 }
 
-/// 定数時間の倍算（[`ct`]）の表。並べ替え命令（`vpermd`）で選べるよう、行・リムごとに 1 番目以降の
-/// エントリの同じリムを 8 個ずつ（256 ビットのレジスタ1本分）並べ、0 番目のエントリは別に持つ
+/// `prod_z` の逆元 1 回から、後ろの鍵から順に圧縮形式 `out` を書き出す
+#[inline(always)]
+fn finish_compress_batch(
+    prod_z: Fe,
+    us: &[Fe; BATCH],
+    zs: &[Fe; BATCH],
+    out: &mut [[u8; 32]; BATCH],
+) {
+    let mut inv = prod_z.invert();
+    for idx in (1..BATCH).rev() {
+        let next_inv = inv * zs[idx];
+        out[idx] = (us[idx] * inv).to_bytes();
+        inv = next_inv;
+    }
+    out[0] = (us[0] * inv).to_bytes();
+}
+
+#[inline(always)]
+unsafe fn load_q(p: [*const u32; 4], offset: usize) -> [__m256i; 4] {
+    unsafe {
+        let v0 = _mm256_cvtepu32_epi64(_mm_loadu_si128(p[0].add(offset).cast()));
+        let v1 = _mm256_cvtepu32_epi64(_mm_loadu_si128(p[1].add(offset).cast()));
+        let v2 = _mm256_cvtepu32_epi64(_mm_loadu_si128(p[2].add(offset).cast()));
+        let v3 = _mm256_cvtepu32_epi64(_mm_loadu_si128(p[3].add(offset).cast()));
+        let t0 = _mm256_unpacklo_epi64(v0, v1);
+        let t1 = _mm256_unpackhi_epi64(v0, v1);
+        let t2 = _mm256_unpacklo_epi64(v2, v3);
+        let t3 = _mm256_unpackhi_epi64(v2, v3);
+        [
+            _mm256_permute2x128_si256::<0x20>(t0, t2),
+            _mm256_permute2x128_si256::<0x20>(t1, t3),
+            _mm256_permute2x128_si256::<0x31>(t0, t2),
+            _mm256_permute2x128_si256::<0x31>(t1, t3),
+        ]
+    }
+}
+
+/// 4つの鍵それぞれの 10 リムへのポインタから、1つの [`Fe4`] だけを読み込んで転置する
+#[inline(always)]
+unsafe fn load_fe4(p: [*const u32; 4]) -> Fe4 {
+    unsafe {
+        let [l0, l1, l2, l3] = load_q(p, 0);
+        let [l4, l5, l6, l7] = load_q(p, 4);
+        // 残りのリム 8・9（各 8 バイト）は XMM で読んでまとめる（未使用の 30・31 語目は読まない）
+        let u0 = _mm_cvtepu32_epi64(_mm_loadl_epi64(p[0].add(8).cast()));
+        let u1 = _mm_cvtepu32_epi64(_mm_loadl_epi64(p[1].add(8).cast()));
+        let u2 = _mm_cvtepu32_epi64(_mm_loadl_epi64(p[2].add(8).cast()));
+        let u3 = _mm_cvtepu32_epi64(_mm_loadl_epi64(p[3].add(8).cast()));
+        let l8 = _mm256_set_m128i(_mm_unpacklo_epi64(u2, u3), _mm_unpacklo_epi64(u0, u1));
+        let l9 = _mm256_set_m128i(_mm_unpackhi_epi64(u2, u3), _mm_unpackhi_epi64(u0, u1));
+        Fe4([l0, l1, l2, l3, l4, l5, l6, l7, l8, l9])
+    }
+}
+
+/// 4鍵ぶんのエントリのポインタ（負の桁は `y+x` と `y-x` のポインタを最初から入れ替える）と負のマスク
+#[inline(always)]
+unsafe fn entry_ptrs(
+    row: &[Entry; COLS],
+    d: &[i16; 4],
+) -> ([*const u32; 4], [*const u32; 4], [*const u32; 4], __m256i) {
+    unsafe {
+        let mut ypx = [std::ptr::null(); 4];
+        let mut ymx = [std::ptr::null(); 4];
+        let mut xy2d = [std::ptr::null(); 4];
+        for k in 0..4 {
+            let base = row[usize::from(d[k].unsigned_abs())].0.as_ptr();
+            let p10 = base.add(10);
+            (ypx[k], ymx[k]) = if d[k] < 0 { (p10, base) } else { (base, p10) };
+            xy2d[k] = base.add(20);
+        }
+        let dv = _mm256_set_epi64x(
+            i64::from(d[3]),
+            i64::from(d[2]),
+            i64::from(d[1]),
+            i64::from(d[0]),
+        );
+        let neg = _mm256_cmpgt_epi64(_mm256_setzero_si256(), dv);
+        (ypx, ymx, xy2d, neg)
+    }
+}
+
+/// 1 行目から 4 鍵ぶんの拡張座標を作る
+#[inline(always)]
+unsafe fn gather_to_extended(row: &[Entry; COLS], d: &[i16; 4]) -> Ext4 {
+    unsafe {
+        let (p_ypx, p_ymx, p_xy2, neg) = entry_ptrs(row, d);
+        let ypx = load_fe4(p_ypx);
+        let ymx = load_fe4(p_ymx);
+        let x = carry(sub(&ypx, &ymx).0);
+        let y = carry(add(&ypx, &ymx).0);
+        let xy2 = neg_masked(&load_fe4(p_xy2), neg);
+        const TWO: [u64; 10] = [2, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        Ext4 {
+            x,
+            y,
+            z: splat(TWO),
+            t: carry(xy2.0),
+        }
+    }
+}
+
+/// 30 本の YMM を一度に抱えてスタックに溢れさせないよう、`y+x`・`y-x`・`2dxy` を 1 つずつ読んで掛ける
+#[inline(always)]
+unsafe fn gather_add_niels<const WITH_T: bool>(
+    p: &Ext4,
+    row: &[Entry; COLS],
+    d: &[i16; 4],
+) -> Ext4 {
+    unsafe {
+        let (p_ypx, p_ymx, p_xy2d, neg) = entry_ptrs(row, d);
+        let pp = mul(&add(&p.y, &p.x), &load_fe4(p_ypx));
+        let mm = mul(&sub(&p.y, &p.x), &load_fe4(p_ymx));
+        let q_xy2d = neg_masked(&load_fe4(p_xy2d), neg);
+        let txy = mul(&p.t, &q_xy2d);
+        finish_add_niels::<WITH_T>(&pp, &mm, &p.z, &txy)
+    }
+}
+
+/// 定数時間の倍算（[`ct`]）の 1 行の組数（8 個ずつ）
+const CT_GROUPS: usize = (ct::cols(ct::W_AVX2) - 1).div_ceil(8);
+
+/// 定数時間の倍算（[`ct`]）の表。並べ替え命令（`vpermd`）の 8 レーンすべてで 8 鍵ぶんを一度に選べるよう、
+/// 行・リムごとに 1 番目以降のエントリの同じリムを 8 個ずつ並べ、0 番目のエントリは別に持つ
 pub struct CtTable4 {
     /// [行][リム q（30）][8 個の組 c] の 8 リム。組 c の j 番目は 1 + 8c + j 番目のエントリ
     perm: Box<[Limbs8]>,
@@ -552,17 +946,12 @@ impl CtTable4 {
         assert!(groups <= 16, "表引きのマスクは 16 組まで");
         let entries: Vec<[u32; 32]> = ct::table(w)
             .into_iter()
-            .map(|entry| {
-                let mut limbs = [0u32; 32];
-                for (f, fe) in entry.into_iter().enumerate() {
-                    for (dst, src) in limbs[10 * f..10 * f + 10]
-                        .iter_mut()
-                        .zip(split(fe.reduce()))
-                    {
-                        *dst = src as u32;
-                    }
+            .enumerate()
+            .map(|(idx, mut entry)| {
+                if idx < cols {
+                    entry[2] = row0_xy2(entry[0], entry[1]);
                 }
-                limbs
+                pack_entry(entry).0
             })
             .collect();
         let mut perm = Vec::new();
@@ -592,45 +981,54 @@ impl CtTable4 {
         out: &mut [Extended; N],
     ) {
         let _ = avx2;
+        assert_eq!(self.groups, CT_GROUPS);
+        let mut acc = vec![Ext4::zeroed(); N / 4];
         // SAFETY: Avx2 があるので、CPU は AVX2 に対応している
         unsafe {
-            self.mul_base_batch_avx2::<{ ct::W_AVX2 }, { ct::rows(ct::W_AVX2) }, N>(scalars, out)
+            self.mul_base_batch_avx2::<{ ct::W_AVX2 }, { ct::rows(ct::W_AVX2) }, CT_GROUPS, N>(
+                scalars, &mut acc, out,
+            )
         }
     }
 
     #[target_feature(enable = "avx2")]
-    fn mul_base_batch_avx2<const W: usize, const R: usize, const N: usize>(
+    fn mul_base_batch_avx2<const W: usize, const R: usize, const G: usize, const N: usize>(
         &self,
         scalars: &[[u8; 32]; N],
+        acc: &mut [Ext4],
         out: &mut [Extended; N],
     ) {
-        const { assert!(N.is_multiple_of(4)) };
-        // digits[i][k] = k 番目の鍵の i 桁目
-        let mut digits = [[0i16; N]; R];
-        for (k, s) in scalars.iter().enumerate() {
-            for (i, d) in ct::digits::<W, R>(s).into_iter().enumerate() {
-                digits[i][k] = d;
-            }
-        }
-        // SAFETY: この関数は AVX2 を有効にしてコンパイルされ、AVX2 に対応した CPU でだけ呼ばれる
+        const { assert!(N > 0 && N.is_multiple_of(4)) };
+        let last = unsafe { self.accumulate_ct_until_last::<W, R, G, N>(scalars, acc) };
+        let pairs = N / 8;
         unsafe {
-            let mut acc: Vec<Ext4> = digits[0]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .map(|d| to_extended(&self.select(0, d)))
-                .collect();
-            for (i, ds) in digits.iter().enumerate().take(R - 1).skip(1) {
-                for (a, d) in acc.iter_mut().zip(ds.as_chunks::<4>().0) {
-                    *a = add_niels::<true>(a, &self.select(i, d));
+            for p in 0..pairs {
+                let d8: &[i16; 8] = last[8 * p..8 * p + 8].try_into().unwrap();
+                let (q0, q1) = self.select_pair::<G>(R - 1, d8);
+                let r0 = add_niels::<false>(&acc[2 * p], &q0);
+                let r1 = add_niels::<false>(&acc[2 * p + 1], &q1);
+                for (sub_g, r) in [(0, &r0), (1, &r1)] {
+                    let (x, y, z, t) = (lanes(&r.x), lanes(&r.y), lanes(&r.z), lanes(&r.t));
+                    let base = 8 * p + 4 * sub_g;
+                    for k in 0..4 {
+                        out[base + k] = Extended {
+                            x: x[k],
+                            y: y[k],
+                            z: z[k],
+                            t: t[k],
+                        };
+                    }
                 }
             }
-            let last = digits[R - 1].as_chunks::<4>().0;
-            for ((a, d), o) in acc.iter_mut().zip(last).zip(out.as_chunks_mut::<4>().0) {
-                *a = add_niels::<false>(a, &self.select(R - 1, d));
-                let (x, y, z, t) = (lanes(&a.x), lanes(&a.y), lanes(&a.z), lanes(&a.t));
+            if !N.is_multiple_of(8) {
+                let g = N / 4 - 1;
+                let d4: &[i16; 4] = last[4 * g..4 * g + 4].try_into().unwrap();
+                let d8 = [d4[0], d4[1], d4[2], d4[3], d4[0], d4[1], d4[2], d4[3]];
+                let (q0, _) = self.select_pair::<G>(R - 1, &d8);
+                let r = add_niels::<false>(&acc[g], &q0);
+                let (x, y, z, t) = (lanes(&r.x), lanes(&r.y), lanes(&r.z), lanes(&r.t));
                 for k in 0..4 {
-                    o[k] = Extended {
+                    out[4 * g + k] = Extended {
                         x: x[k],
                         y: y[k],
                         z: z[k],
@@ -641,74 +1039,203 @@ impl CtTable4 {
         }
     }
 
-    /// [`gather`] の定数時間版: `i` 行目の全エントリを読み込み、`vpermd`（レジスタの 8 個から、
-    /// 32 ビットの要素ごとの番号で1つを選ぶ）で |d| - 1 番目を選ぶ。8 個の組が複数あれば全部の組で選び、
-    /// 番号の組と一致したレーンにだけ移す。桁が 0 のレーンは 0 番目のエントリにする。
-    /// 読む場所と命令の列は桁の値によらない
-    #[inline(always)]
-    unsafe fn select(&self, i: usize, d: &[i16; 4]) -> Niels4 {
+    /// [`Table4::mul_base_compress`] の定数時間版（アロケーションなし、8 鍵ずつ `vpermd` で表を引く）
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Deriver の事前確保バッファをそのまま渡すため"
+    )]
+    pub(crate) fn mul_base_compress(
+        &self,
+        avx2: Avx2,
+        scalars: &[[u8; 32]; BATCH],
+        acc: &mut [Ext4; BATCH / 4],
+        us: &mut [Fe; BATCH],
+        zs: &mut [Fe; BATCH],
+        xs: &mut [Fe; BATCH],
+        xds: &mut [Fe; BATCH],
+        out: &mut [[u8; 32]; BATCH],
+    ) {
+        let _ = avx2;
+        assert_eq!(self.groups, CT_GROUPS);
+        // SAFETY: Avx2 があるので、CPU は AVX2 に対応している
         unsafe {
-            // 絶対値も分岐なしで（m は負なら -1、そうでなければ 0）
-            let abs = d.map(|x| {
-                let m = x >> 15;
-                i64::from((x ^ m) - m)
-            });
-            let abs = _mm256_set_epi64x(abs[3], abs[2], abs[1], abs[0]);
-            let is_zero = _mm256_cmpeq_epi64(abs, _mm256_setzero_si256());
-            // 64 ビットのレーンの下の 32 ビットが番号（vpermd は下 3 ビットだけを使う）。上の 32 ビットで選んだ値は
-            // 最後に捨てる。桁が 0 のレーンの番号（-1）は、最後に上書きする
-            let idx = _mm256_sub_epi64(abs, _mm256_set1_epi64x(1));
-            let group = _mm256_srli_epi64::<3>(idx);
-            let groups = self.groups;
-            let mut in_group = [_mm256_setzero_si256(); 16];
-            for (c, m) in in_group.iter_mut().enumerate().take(groups) {
-                *m = _mm256_cmpeq_epi64(group, _mm256_set1_epi64x(c as i64));
-            }
-            let low = _mm256_set1_epi64x(0xffff_ffff);
-            let zero = &self.zero[i];
-            let limbs = &self.perm[i * 30 * groups..(i + 1) * 30 * groups];
-            let mut l = [_mm256_setzero_si256(); 32];
-            for q in 0..30 {
-                let g = &limbs[q * groups..(q + 1) * groups];
-                let pick = |c: usize| {
-                    _mm256_permutevar8x32_epi32(_mm256_load_si256(g[c].0.as_ptr().cast()), idx)
-                };
-                let mut r = pick(0);
-                for c in 1..groups {
-                    r = _mm256_blendv_epi8(r, pick(c), in_group[c]);
-                }
-                let r = _mm256_and_si256(r, low);
-                l[q] = _mm256_blendv_epi8(r, _mm256_set1_epi64x(i64::from(zero[q])), is_zero);
-            }
-            niels(&l, d)
+            self.mul_base_compress_avx2::<{ ct::W_AVX2 }, { ct::rows(ct::W_AVX2) }, CT_GROUPS>(
+                scalars, acc, us, zs, xs, xds, out,
+            )
         }
     }
-}
 
-/// レーンにそろえたリム（y+x, y-x, 2dxy の 10 個ずつ）を体の元にし、負の桁のレーンの符号を反転する
-#[inline(always)]
-unsafe fn niels(l: &[__m256i; 32], d: &[i16; 4]) -> Niels4 {
-    unsafe {
-        let fe = |r: usize| Fe4(*l[r..].first_chunk().expect("32 リムのうち 10 個"));
-        let (ypx, ymx, xy2d) = (fe(0), fe(10), fe(20));
-        // -P = (-x, y): y+x と y-x を入れ替え、2dxy を反転する
-        let d = d.map(i64::from);
-        let neg = _mm256_cmpgt_epi64(
-            _mm256_setzero_si256(),
-            _mm256_set_epi64x(d[3], d[2], d[1], d[0]),
-        );
-        let zero = splat([0; 10]);
-        Niels4 {
-            ypx: select_fe(neg, &ymx, &ypx),
-            ymx: select_fe(neg, &ypx, &ymx),
-            xy2d: select_fe(neg, &sub(&zero, &xy2d), &xy2d),
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Deriver の事前確保バッファをそのまま渡すため"
+    )]
+    #[target_feature(enable = "avx2")]
+    fn mul_base_compress_avx2<const W: usize, const R: usize, const G: usize>(
+        &self,
+        scalars: &[[u8; 32]; BATCH],
+        acc: &mut [Ext4; BATCH / 4],
+        us: &mut [Fe; BATCH],
+        zs: &mut [Fe; BATCH],
+        xs: &mut [Fe; BATCH],
+        xds: &mut [Fe; BATCH],
+        out: &mut [[u8; 32]; BATCH],
+    ) {
+        let last = unsafe { self.accumulate_ct_until_last::<W, R, G, BATCH>(scalars, acc) };
+        let last_pairs = last.as_chunks::<8>().0;
+        let mut prod_z = Fe::ONE;
+        for (p, d8) in last_pairs.iter().enumerate() {
+            let (r0, r1) = unsafe {
+                let (q0, q1) = self.select_pair::<G>(R - 1, d8);
+                (
+                    add_niels::<false>(&acc[2 * p], &q0),
+                    add_niels::<false>(&acc[2 * p + 1], &q1),
+                )
+            };
+            store_group_for_compress(2 * p, &r0, &mut prod_z, us, zs, xs, xds);
+            store_group_for_compress(2 * p + 1, &r1, &mut prod_z, us, zs, xs, xds);
+        }
+        finish_compress_batch(prod_z, us, zs, out);
+    }
+
+    #[inline(always)]
+    unsafe fn accumulate_ct_until_last<
+        const W: usize,
+        const R: usize,
+        const G: usize,
+        const N: usize,
+    >(
+        &self,
+        scalars: &[[u8; 32]; N],
+        acc: &mut [Ext4],
+    ) -> [i16; N] {
+        unsafe {
+            let mut digits = std::mem::MaybeUninit::<[[i16; N]; R]>::uninit();
+            let digits_ptr = digits.as_mut_ptr().cast::<[i16; N]>();
+            for (k, s) in scalars.iter().enumerate() {
+                let ds = ct::digits::<W, R>(s);
+                for i in 0..R {
+                    (*digits_ptr.add(i)).as_mut_ptr().add(k).write(ds[i]);
+                }
+            }
+            let digits = digits.assume_init_ref();
+            let pairs = N / 8;
+            for p in 0..pairs {
+                let d8: &[i16; 8] = digits[0][8 * p..8 * p + 8].try_into().unwrap();
+                let (q0, q1) = self.select_pair::<G>(0, d8);
+                acc[2 * p] = to_extended(&q0);
+                acc[2 * p + 1] = to_extended(&q1);
+            }
+            if !N.is_multiple_of(8) {
+                let g = N / 4 - 1;
+                let d4: &[i16; 4] = digits[0][4 * g..4 * g + 4].try_into().unwrap();
+                let d8 = [d4[0], d4[1], d4[2], d4[3], d4[0], d4[1], d4[2], d4[3]];
+                let (q0, _) = self.select_pair::<G>(0, &d8);
+                acc[g] = to_extended(&q0);
+            }
+            for i in 1..R - 1 {
+                for p in 0..pairs {
+                    let d8: &[i16; 8] = digits[i][8 * p..8 * p + 8].try_into().unwrap();
+                    let (q0, q1) = self.select_pair::<G>(i, d8);
+                    acc[2 * p] = add_niels::<true>(&acc[2 * p], &q0);
+                    acc[2 * p + 1] = add_niels::<true>(&acc[2 * p + 1], &q1);
+                }
+                if !N.is_multiple_of(8) {
+                    let g = N / 4 - 1;
+                    let d4: &[i16; 4] = digits[i][4 * g..4 * g + 4].try_into().unwrap();
+                    let d8 = [d4[0], d4[1], d4[2], d4[3], d4[0], d4[1], d4[2], d4[3]];
+                    let (q0, _) = self.select_pair::<G>(i, &d8);
+                    acc[g] = add_niels::<true>(&acc[g], &q0);
+                }
+            }
+            digits[R - 1]
+        }
+    }
+
+    /// 定数時間の表引き: `vpermd` の 32 ビット 8 レーンすべてに 8 鍵ぶんの番号を入れ、1 回の走査で
+    /// 2 組（4 鍵 × 2）の [`Niels4`] を同時に作る。
+    /// `abs == 0` のとき `idx = -1 = 0xffff_ffff`、`idx >> 3 = 0x1fff_ffff` となってどの組番号 `0..G` とも
+    /// 一致しないため、`is_zero` と `in_group[0..G]` は互いに排他的になり、遅い `vpblendvb` を使わず
+    /// `vpand` と `vpor` だけで選べる。読む場所と命令の列は桁の値によらない
+    #[inline(always)]
+    unsafe fn select_pair<const G: usize>(&self, i: usize, d: &[i16; 8]) -> (Niels4, Niels4) {
+        unsafe {
+            let zero256 = _mm256_setzero_si256();
+            let d8 = _mm256_cvtepi16_epi32(_mm_loadu_si128(d.as_ptr().cast()));
+            let neg8 = _mm256_cmpgt_epi32(zero256, d8);
+            let abs8 = _mm256_abs_epi32(d8);
+            let is_zero = _mm256_cmpeq_epi32(abs8, zero256);
+            let idx8 = _mm256_sub_epi32(abs8, _mm256_set1_epi32(1));
+            let group8 = _mm256_srli_epi32::<3>(idx8);
+
+            let mut in_group = [zero256; G];
+            for c in 0..G {
+                in_group[c] = _mm256_cmpeq_epi32(group8, _mm256_set1_epi32(c as i32));
+            }
+
+            let zero_row = &self.zero[i];
+            let limbs = &self.perm[i * 30 * G..(i + 1) * 30 * G];
+
+            macro_rules! pick_limb {
+                ($q:expr) => {{
+                    let q = $q;
+                    let base_ptr = limbs.as_ptr().add(q * G);
+                    let mut r =
+                        _mm256_and_si256(is_zero, _mm256_set1_epi32(zero_row[q].cast_signed()));
+                    for c in 0..G {
+                        let v = _mm256_load_si256((*base_ptr.add(c)).0.as_ptr().cast());
+                        let p = _mm256_permutevar8x32_epi32(v, idx8);
+                        r = _mm256_or_si256(r, _mm256_and_si256(in_group[c], p));
+                    }
+                    r
+                }};
+            }
+
+            let mut ypx0 = [zero256; 10];
+            let mut ypx1 = [zero256; 10];
+            let mut ymx0 = [zero256; 10];
+            let mut ymx1 = [zero256; 10];
+            for m in 0..10 {
+                let rypx = pick_limb!(m);
+                let rymx = pick_limb!(10 + m);
+                // 負の桁のレーンだけ y+x と y-x を 8 鍵まとめて入れ替えてから 64 ビット 4 レーン × 2 に広げる
+                let diff = _mm256_and_si256(_mm256_xor_si256(rypx, rymx), neg8);
+                let sypx = _mm256_xor_si256(rypx, diff);
+                let symx = _mm256_xor_si256(rymx, diff);
+                ypx0[m] = _mm256_cvtepu32_epi64(_mm256_castsi256_si128(sypx));
+                ypx1[m] = _mm256_cvtepu32_epi64(_mm256_extracti128_si256::<1>(sypx));
+                ymx0[m] = _mm256_cvtepu32_epi64(_mm256_castsi256_si128(symx));
+                ymx1[m] = _mm256_cvtepu32_epi64(_mm256_extracti128_si256::<1>(symx));
+            }
+
+            let mut xy2d0 = [zero256; 10];
+            let mut xy2d1 = [zero256; 10];
+            for m in 0..10 {
+                let rxy = pick_limb!(20 + m);
+                xy2d0[m] = _mm256_cvtepu32_epi64(_mm256_castsi256_si128(rxy));
+                xy2d1[m] = _mm256_cvtepu32_epi64(_mm256_extracti128_si256::<1>(rxy));
+            }
+            let neg_lo = _mm256_cvtepi32_epi64(_mm256_castsi256_si128(neg8));
+            let neg_hi = _mm256_cvtepi32_epi64(_mm256_extracti128_si256::<1>(neg8));
+
+            (
+                Niels4 {
+                    ypx: Fe4(ypx0),
+                    ymx: Fe4(ymx0),
+                    xy2d: neg_masked(&Fe4(xy2d0), neg_lo),
+                },
+                Niels4 {
+                    ypx: Fe4(ypx1),
+                    ymx: Fe4(ymx1),
+                    xy2d: neg_masked(&Fe4(xy2d1), neg_hi),
+                },
+            )
         }
     }
 }
 
 /// 4鍵ぶんの表の値（1エントリ = 64 バイトの行2つ）を L1 に読み込み始める
 #[inline(always)]
-unsafe fn prefetch(row: &[Entry], d: &[i16; 4]) {
+unsafe fn prefetch(row: &[Entry; COLS], d: &[i16; 4]) {
     unsafe {
         for &x in d {
             let p: *const i8 = (&raw const row[usize::from(x.unsigned_abs())]).cast();
@@ -718,15 +1245,6 @@ unsafe fn prefetch(row: &[Entry], d: &[i16; 4]) {
     }
 }
 
-/// エントリの `4q`〜`4q+3` 番目のリムを 64 ビットのレーンに広げて読む
-#[inline(always)]
-unsafe fn load4(e: &[u32; 32], q: usize) -> __m256i {
-    unsafe {
-        let s: &[u32; 4] = e[4 * q..].first_chunk().expect("エントリは 32 リム");
-        // s は 16 バイトの有効な参照（_mm_loadu_si128 は境界をそろえなくてよい）
-        _mm256_cvtepu32_epi64(_mm_loadu_si128(s.as_ptr().cast()))
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -817,13 +1335,14 @@ mod tests {
         Sub,
         Mul,
         Carry,
+        Neg,
     }
 
     /// 4レーンの体演算が、多倍長整数の計算と一致する（入力は `Fe4` に書いた条件ちょうどまで）。
     /// 乗算と繰り上げの結果は 1.01 倍未満
     #[rstest]
     fn arithmetic_matches_bigint(
-        #[values(Arith::Add, Arith::Sub, Arith::Mul, Arith::Carry)] op: Arith,
+        #[values(Arith::Add, Arith::Sub, Arith::Mul, Arith::Carry, Arith::Neg)] op: Arith,
         avx2: Option<Avx2>,
     ) {
         let Some(_) = avx2 else { return };
@@ -833,33 +1352,52 @@ mod tests {
             Arith::Sub => ((4, 1), (3, 2)),
             Arith::Mul => ((5, 1), (13, 4)),
             Arith::Carry => ((1 << 37, 1), (1, 1)),
+            Arith::Neg => ((3, 2), (1, 1)),
         };
-        check(1024, (fe4_below(an, ad), fe4_below(bn, bd)), |(a, b)| {
-            // SAFETY: avx2() で対応を確かめた
-            let got = unsafe {
-                let (x, y) = (fe4(a), fe4(b));
-                match op {
-                    Arith::Add => add(&x, &y),
-                    Arith::Sub => sub(&x, &y),
-                    Arith::Mul => mul(&x, &y),
-                    Arith::Carry => carry(x.0),
+        check(
+            1024,
+            (fe4_below(an, ad), fe4_below(bn, bd), any::<u8>()),
+            |(a, b, k)| {
+                // SAFETY: avx2() で対応を確かめた
+                let got = unsafe {
+                    let (x, y) = (fe4(a), fe4(b));
+                    match op {
+                        Arith::Add => add(&x, &y),
+                        Arith::Sub => sub(&x, &y),
+                        Arith::Mul => mul(&x, &y),
+                        Arith::Carry => carry(x.0),
+                        Arith::Neg => {
+                            let m = _mm256_set_epi64x(
+                                -i64::from(k >> 3 & 1),
+                                -i64::from(k >> 2 & 1),
+                                -i64::from(k >> 1 & 1),
+                                -i64::from(k & 1),
+                            );
+                            neg_masked(&x, m)
+                        }
+                    }
+                };
+                for lane in 0..4 {
+                    let (va, vb) = (value(&a[lane]), value(&b[lane]));
+                    let g = value(&raw_lanes(&got)[lane]);
+                    match op {
+                        Arith::Add => prop_assert_eq!(g, va + vb),
+                        Arith::Sub => prop_assert_eq!(modp(&g), modp(&(va - vb))),
+                        Arith::Mul => prop_assert_eq!(modp(&g), modp(&(va * vb))),
+                        Arith::Carry => prop_assert_eq!(modp(&g), modp(&va)),
+                        Arith::Neg if k >> lane & 1 == 1 => prop_assert_eq!(modp(&g), modp(&-va)),
+                        Arith::Neg => prop_assert_eq!(raw_lanes(&got)[lane], a[lane]),
+                    }
                 }
-            };
-            for k in 0..4 {
-                let (va, vb) = (value(&a[k]), value(&b[k]));
-                let g = value(&raw_lanes(&got)[k]);
-                match op {
-                    Arith::Add => prop_assert_eq!(g, va + vb),
-                    Arith::Sub => prop_assert_eq!(modp(&g), modp(&(va - vb))),
-                    Arith::Mul => prop_assert_eq!(modp(&g), modp(&(va * vb))),
-                    Arith::Carry => prop_assert_eq!(modp(&g), modp(&va)),
+                if let Arith::Mul | Arith::Carry = op {
+                    prop_assert!(below(&got, 101, 100), "1.01 倍以上: {:?}", raw_lanes(&got));
                 }
-            }
-            if let Arith::Mul | Arith::Carry = op {
-                prop_assert!(below(&got, 101, 100), "1.01 倍以上: {:?}", raw_lanes(&got));
-            }
-            Ok(())
-        });
+                if let Arith::Neg = op {
+                    prop_assert!(below(&got, 2, 1), "2 倍以上: {:?}", raw_lanes(&got));
+                }
+                Ok(())
+            },
+        );
     }
 
     /// [`lanes`] は隣り合う2リムをまとめて、同じ値の 51 ビットのリムにする

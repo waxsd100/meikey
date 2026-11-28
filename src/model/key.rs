@@ -41,6 +41,17 @@ const HEAD_B64: &[u8; HEAD_BYTES / 3 * 4] = b"AAAAC3NzaC1lZDI1NTE5AAAA";
 /// 固定部分はコピーし、鍵ごとに変わる後半33バイトだけをエンコードする。
 #[inline]
 pub fn encode_public_b64(public: &[u8; 32], out: &mut PublicB64) {
+    #[cfg(target_arch = "x86_64")]
+    if std::arch::is_x86_feature_detected!("avx2") {
+        // SAFETY: AVX2 の対応を確かめた
+        unsafe { encode_public_b64_avx2(public, out) };
+        return;
+    }
+    encode_public_b64_scalar(public, out);
+}
+
+#[inline]
+fn encode_public_b64_scalar(public: &[u8; 32], out: &mut PublicB64) {
     let mut tail = [0u8; BLOB_LEN - HEAD_BYTES];
     tail[..BLOB_HEADER.len() - HEAD_BYTES].copy_from_slice(&BLOB_HEADER[HEAD_BYTES..]);
     tail[BLOB_HEADER.len() - HEAD_BYTES..].copy_from_slice(public);
@@ -49,6 +60,58 @@ pub fn encode_public_b64(public: &[u8; 32], out: &mut PublicB64) {
         .encode_slice(tail, &mut out[HEAD_B64.len()..])
         .expect("バッファ長は定数で一致している");
     debug_assert_eq!(HEAD_B64.len() + written, PUBLIC_B64_LEN);
+}
+
+/// AVX2 で後半 33 バイト（`[32, public[0..32]]`）を 24 バイト × 2 回（重なりあり）で 44 文字の base64 に変換する
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn encode_public_b64_avx2(public: &[u8; 32], out: &mut PublicB64) {
+    use std::arch::x86_64::*;
+
+    #[inline(always)]
+    unsafe fn encode24(v: __m256i) -> __m256i {
+        unsafe {
+            let shuf = _mm256_setr_epi8(
+                1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10, 1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8,
+                7, 10, 9, 11, 10,
+            );
+            let s = _mm256_shuffle_epi8(v, shuf);
+            let t0 = _mm256_and_si256(s, _mm256_set1_epi32(0x0fc0_fc00));
+            let t1 = _mm256_mulhi_epu16(t0, _mm256_set1_epi32(0x0400_0040));
+            let t2 = _mm256_and_si256(s, _mm256_set1_epi32(0x003f_03f0));
+            let t3 = _mm256_mullo_epi16(t2, _mm256_set1_epi32(0x0100_0010));
+            let idx = _mm256_or_si256(t1, t3);
+
+            let mut lut_idx = _mm256_subs_epu8(idx, _mm256_set1_epi8(51));
+            lut_idx = _mm256_sub_epi8(lut_idx, _mm256_cmpgt_epi8(idx, _mm256_set1_epi8(25)));
+            let lut = _mm256_setr_epi8(
+                65, 71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -19, -16, 0, 0, 65, 71, -4, -4, -4,
+                -4, -4, -4, -4, -4, -4, -4, -19, -16, 0, 0,
+            );
+            _mm256_add_epi8(idx, _mm256_shuffle_epi8(lut, lut_idx))
+        }
+    }
+
+    out[..HEAD_B64.len()].copy_from_slice(HEAD_B64);
+    let p = public.as_ptr();
+    unsafe {
+        // 前半 24 バイト: tail[0..12] = [32, p[0..11]]、tail[12..24] = p[11..23] -> out[24..56]
+        let lo0 = _mm_or_si128(
+            _mm_slli_si128::<1>(_mm_loadu_si128(p.cast())),
+            _mm_cvtsi32_si128(i32::from(BLOB_HEADER[HEAD_BYTES])),
+        );
+        let hi0 = _mm_loadu_si128(p.add(11).cast());
+        let c0 = encode24(_mm256_set_m128i(hi0, lo0));
+
+        // 後半 24 バイト: tail[9..21] = p[8..20]、tail[21..33] = p[20..32] -> out[36..68]
+        let lo1 = _mm_loadu_si128(p.add(8).cast());
+        let hi1 = _mm_srli_si128::<4>(_mm_loadu_si128(p.add(16).cast()));
+        let c1 = encode24(_mm256_set_m128i(hi1, lo1));
+
+        let dst = out.as_mut_ptr();
+        _mm256_storeu_si256(dst.add(24).cast(), c0);
+        _mm256_storeu_si256(dst.add(36).cast(), c1);
+    }
 }
 
 /// コメントに使えない文字が入っている

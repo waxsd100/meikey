@@ -97,7 +97,35 @@ impl Fe {
 
     #[inline(always)]
     pub fn square(self) -> Fe {
-        self * self
+        #[inline(always)]
+        fn m(x: u64, y: u64) -> u128 {
+            u128::from(x) * u128::from(y)
+        }
+        let [a0, a1, a2, a3, a4] = self.0;
+        // 対称性を利用して 25 回の乗算を 15 回に減らす（2 倍や 19・38 倍は 64 ビットで先に計算しても 2^60 未満）
+        let a0_2 = a0 * 2;
+        let a1_2 = a1 * 2;
+        let a1_38 = a1 * 38;
+        let a2_38 = a2 * 38;
+        let a3_19 = a3 * 19;
+        let a3_38 = a3 * 38;
+        let a4_19 = a4 * 19;
+
+        let c0 = m(a0, a0) + m(a1_38, a4) + m(a2_38, a3);
+        let mut l0 = (c0 as u64) & MASK;
+        let c1 = (c0 >> 51) + m(a0_2, a1) + m(a2_38, a4) + m(a3_19, a3);
+        let l1 = (c1 as u64) & MASK;
+        let c2 = (c1 >> 51) + m(a0_2, a2) + m(a1, a1) + m(a3_38, a4);
+        let l2 = (c2 as u64) & MASK;
+        let c3 = (c2 >> 51) + m(a0_2, a3) + m(a1_2, a2) + m(a4_19, a4);
+        let l3 = (c3 as u64) & MASK;
+        let c4 = (c3 >> 51) + m(a0_2, a4) + m(a1_2, a3) + m(a2, a2);
+        let l4 = (c4 as u64) & MASK;
+
+        l0 += ((c4 >> 51) as u64) * 19;
+        let l1 = l1 + (l0 >> 51);
+        l0 &= MASK;
+        Fe([l0, l1, l2, l3, l4])
     }
 
     pub fn neg(self) -> Fe {
@@ -123,8 +151,12 @@ impl Fe {
         a_250_0.pow2k(5) * a11 // a^(2^255 - 32 + 11) = a^(p - 2)
     }
 
-    fn pow2k(self, k: u32) -> Fe {
-        (0..k).fold(self, |x, _| x.square())
+    #[inline(always)]
+    fn pow2k(mut self, k: u32) -> Fe {
+        for _ in 0..k {
+            self = self.square();
+        }
+        self
     }
 
     /// 複数の元の逆元をまとめて計算する（Montgomery の一括逆元: 逆元1回 + 乗算 3(n-1) 回）
@@ -186,31 +218,28 @@ impl Mul for Fe {
         fn m(x: u64, y: u64) -> u128 {
             u128::from(x) * u128::from(y)
         }
-        let (a, b) = (self.0, b.0);
-        // 2^255 = 19 (mod p) なので、桁あふれ分は 19 倍して下に回す
-        let b1 = b[1] * 19;
-        let b2 = b[2] * 19;
-        let b3 = b[3] * 19;
-        let b4 = b[4] * 19;
+        let [a0, a1, a2, a3, a4] = self.0;
+        let [b0, b1, b2, b3, b4] = b.0;
+        // 2^255 = 19 (mod p) なので、桁あふれ分は 19 倍して下に回す。
+        // 128 ビットのアキュムレータを5本同時に抱えると汎用レジスタから溢れてスタックに退避されるため、
+        // 列ごとにすぐ桁上がりを渡して生存期間を1本分にする
+        let b1_19 = b1 * 19;
+        let b2_19 = b2 * 19;
+        let b3_19 = b3 * 19;
+        let b4_19 = b4 * 19;
 
-        let c0 = m(a[0], b[0]) + m(a[4], b1) + m(a[3], b2) + m(a[2], b3) + m(a[1], b4);
-        let mut c1 = m(a[1], b[0]) + m(a[0], b[1]) + m(a[4], b2) + m(a[3], b3) + m(a[2], b4);
-        let mut c2 = m(a[2], b[0]) + m(a[1], b[1]) + m(a[0], b[2]) + m(a[4], b3) + m(a[3], b4);
-        let mut c3 = m(a[3], b[0]) + m(a[2], b[1]) + m(a[1], b[2]) + m(a[0], b[3]) + m(a[4], b4);
-        let mut c4 = m(a[4], b[0]) + m(a[3], b[1]) + m(a[2], b[2]) + m(a[1], b[3]) + m(a[0], b[4]);
-
-        c1 += u128::from((c0 >> 51) as u64);
+        let c0 = m(a0, b0) + m(a4, b1_19) + m(a3, b2_19) + m(a2, b3_19) + m(a1, b4_19);
         let mut l0 = (c0 as u64) & MASK;
-        c2 += u128::from((c1 >> 51) as u64);
+        let c1 = (c0 >> 51) + m(a1, b0) + m(a0, b1) + m(a4, b2_19) + m(a3, b3_19) + m(a2, b4_19);
         let l1 = (c1 as u64) & MASK;
-        c3 += u128::from((c2 >> 51) as u64);
+        let c2 = (c1 >> 51) + m(a2, b0) + m(a1, b1) + m(a0, b2) + m(a4, b3_19) + m(a3, b4_19);
         let l2 = (c2 as u64) & MASK;
-        c4 += u128::from((c3 >> 51) as u64);
+        let c3 = (c2 >> 51) + m(a3, b0) + m(a2, b1) + m(a1, b2) + m(a0, b3) + m(a4, b4_19);
         let l3 = (c3 as u64) & MASK;
-        let carry = (c4 >> 51) as u64;
+        let c4 = (c3 >> 51) + m(a4, b0) + m(a3, b1) + m(a2, b2) + m(a1, b3) + m(a0, b4);
         let l4 = (c4 as u64) & MASK;
 
-        l0 += carry * 19;
+        l0 += ((c4 >> 51) as u64) * 19;
         let l1 = l1 + (l0 >> 51);
         l0 &= MASK;
         Fe([l0, l1, l2, l3, l4])

@@ -3,10 +3,10 @@
 //! 512 ビットレジスタの 64 ビットのレーン k に、k 番目の鍵の同じリムを入れる（8鍵を縦に並べる）。
 //! 体演算は、CPU が持っている乗算命令に合わせて2通り用意している。
 //!
-//! | | 対象の CPU | 乗算命令 | リム | 1回の乗算 |
+//! | | 対象の CPU | 乗算命令 | リム | 1回の乗算 / 2乗 |
 //! |---|---|---|---|---|
-//! | [`ifma`] | AVX-512 IFMA あり（Intel は Ice Lake・Sapphire Rapids 以降、AMD は Zen 4 以降） | `vpmadd52luq` / `vpmadd52huq`（52×52→104 ビットの積和） | 51 ビット × 5 | 積和 50 命令 |
-//! | [`f`] | AVX-512F まで（Skylake-SP・Cascade Lake） | `vpmuludq`（32×32→64 ビット） | 25.5 ビット × 10 | 乗算 109 命令 |
+//! | [`ifma`] | AVX-512 IFMA あり（Intel は Ice Lake・Sapphire Rapids 以降、AMD は Zen 4 以降） | `vpmadd52luq` / `vpmadd52huq`（52×52→104 ビットの積和） | 51 ビット × 5 | 積和 50 / 30 命令 |
+//! | [`f`] | AVX-512F まで（Skylake-SP・Cascade Lake） | `vpmuludq`（32×32→64 ビット） | 25.5 ビット × 10 | 乗算 109 / 60 命令 |
 //!
 //! IFMA が AVX-512 で鍵の計算が速くなる本命で、52 ビットの積を1命令で作れるのでリムが半分になり、
 //! 乗算の命令数が約4分の1になる。IFMA の無い CPU では、乗算命令が AVX2 と同じ `vpmuludq` なので
@@ -14,19 +14,16 @@
 //! 命令で書いている。
 //!
 //! 体演算以外（このファイル）は2通りで共通:
-//! - 表: 1エントリ = 64 ビット × 16 ワード（128 バイト、キャッシュライン2本）。y+x, y-x, 2dxy を
+//! - 表: 1エントリ = 64 ビット × 16 ワード（128 バイト、キャッシュライン2本）。y+x, y-x, 2dxy（1 行目のみ 2xy）を
 //!   5 ワードずつ（[`Field8::pack`] の形）並べ、最後の1ワードは空き
 //! - 表引き: 8鍵ぶんのエントリを読み込み、8×8 の転置でワードごとのレジスタにする。定数時間の倍算（[`ct`]、
-//!   `*_ct` の関数）では、行の全エントリを読み込み、`vpermt2q` で各レーンの桁のエントリを選ぶ（[`CtTable8`]）
+//!   `*_ct` の関数）では、行の全エントリを読み込み、ゼロマスク付き `vpermt2q` と `vpternlogq` で各レーンの桁のエントリを選ぶ
 //! - 符号反転: 桁の符号ビットをそのままマスクレジスタ（k）にして、負の桁のレーンだけ y+x と y-x を
 //!   入れ替え（`vpblendmq`）、2dxy を反転する（マスク付きの `vpsubq`）
 //!
 //! `#[target_feature]` の付いた関数は `#[inline(always)]` にできず、体演算が関数呼び出しのまま
-//! 残って遅くなる。そこで `#[target_feature]` は入口（[`ifma::mul_base_batch`]・[`f::mul_base_batch`]
-//! の中の safe な `#[target_feature] fn`）だけに付け、中で使う関数はすべて `#[inline(always)]` の
-//! `unsafe fn` にして入口に展開させる。これらの `unsafe fn` は、[`Avx512::detect`]（IFMA の命令は
-//! [`Ifma::detect`]）が通った CPU でだけ呼ぶこと。`#[target_feature]` の無い関数の中では AVX-512 の
-//! 命令が unsafe なので、本体を `unsafe` ブロックで囲む。
+//! 残って遅くなる。そこで `#[target_feature]` は入口だけに付け、中で使う関数はすべて `#[inline(always)]` の
+//! `unsafe fn` にして入口に展開させる（クロージャは `#[target_feature]` を引き継がないため使わない）。
 
 #![expect(
     clippy::needless_range_loop,
@@ -36,7 +33,7 @@
 pub mod f;
 pub mod ifma;
 
-use crate::service::derive::comb::{COLS, Extended, ROWS, Table, signed_digits};
+use crate::service::derive::comb::{COLS, Extended, ROWS, Table, row0_xy2, signed_digits};
 use crate::service::derive::ct;
 use crate::service::derive::field::Fe;
 use std::arch::x86_64::*;
@@ -76,10 +73,9 @@ impl Ifma {
 }
 
 /// 8鍵ぶんの体の元（レーン k が k 番目の鍵）。[`ifma`] と [`f`] で、リムの切り方と演算を差し替える。
-///
-/// どの演算がどんな入力を受け付けるかは実装ごとに違う（各実装のドキュメントを参照）。
-/// 点の演算（[`to_extended`]・[`add_niels`]）は、両方の条件を満たす順番で呼んでいる。
 pub(crate) trait Field8: Copy {
+    /// 作業領域の初期化用のゼロ値
+    fn zeroed() -> Self;
     /// 正規化した 51 ビット × 5 リムを、表に入れる 64 ビット × 5 ワードに
     fn pack(l: [u64; 5]) -> [u64; 5];
     /// 表から集めた 5 ワード（各レーンが [`Field8::pack`] の結果）から
@@ -87,9 +83,13 @@ pub(crate) trait Field8: Copy {
     /// 全レーンに同じ値（正規化した 51 ビット × 5 リム）
     unsafe fn splat(l: [u64; 5]) -> Self;
     unsafe fn add(&self, b: &Self) -> Self;
+    /// `add_niels` の `2Z` 用（次の `add`・`sub` の左辺にしか渡さないため、[`ifma`] では繰り上げを省ける）
+    unsafe fn double(&self) -> Self;
     unsafe fn sub(&self, b: &Self) -> Self;
     unsafe fn mul(&self, b: &Self) -> Self;
-    /// リムを小さくする（値は同じ）。次の `add`・`sub` に渡せる大きさにする
+    /// 2乗（逆元の計算で使う。入力は `mul`・`carry` の結果）
+    unsafe fn square(&self) -> Self;
+    /// リムを小さくする（値は同じ）。次の `add`・`sub`・`mul` に渡せる大きさにする
     unsafe fn carry(&self) -> Self;
     /// マスク `k` のビットが立ったレーンは `b`、ほかは `a`
     unsafe fn blend(k: __mmask8, a: &Self, b: &Self) -> Self;
@@ -108,7 +108,19 @@ pub(crate) struct Ext8<F> {
     t: F,
 }
 
-/// 加算用に前計算したアフィン点 (y+x, y-x, 2dxy) を8つ
+impl<F: Field8> Ext8<F> {
+    pub(crate) fn zeroed() -> Self {
+        let z = F::zeroed();
+        Self {
+            x: z,
+            y: z,
+            z,
+            t: z,
+        }
+    }
+}
+
+/// 加算用に前計算したアフィン点 (y+x, y-x, 2dxy) を8つ（1 行目のみ 3 つ目は 2xy）
 #[derive(Clone, Copy)]
 pub(crate) struct Niels8<F> {
     ypx: F,
@@ -116,37 +128,24 @@ pub(crate) struct Niels8<F> {
     xy2d: F,
 }
 
-/// 拡張座標に（[`crate::service::derive::comb`] の `Niels::to_extended` と同じ: X = 2x, Y = 2y, Z = 2, T = XY/Z）。
-/// X, Y は次の加算で足し引きするので繰り上げておく
+/// 1 行目の点（3 つ目が 2xy）を拡張座標にする（乗算 0 回: X = 2x, Y = 2y, Z = 2, T = 2xy）
 #[inline(always)]
 unsafe fn to_extended<F: Field8>(n: &Niels8<F>) -> Ext8<F> {
     unsafe {
         const TWO: [u64; 5] = [2, 0, 0, 0, 0];
-        // 1/2
-        const INV2: [u64; 5] = [
-            2251799813685239,
-            2251799813685247,
-            2251799813685247,
-            2251799813685247,
-            1125899906842623,
-        ];
         let x = n.ypx.sub(&n.ymx).carry();
         let y = n.ypx.add(&n.ymx).carry();
         Ext8 {
             x,
             y,
             z: F::splat(TWO),
-            t: x.mul(&y).mul(&F::splat(INV2)),
+            t: n.xy2d.carry(),
         }
     }
 }
 
 /// 拡張座標 + アフィン点（[`crate::service::derive::comb`] の `add_niels_impl` と同じ式）。`WITH_T` が false なら
 /// 最後の加算で、結果は分数の形（y = Y/Z、x = X/T。各値は `carry` の結果。comb の `add_niels_last` と同じ）。
-///
-/// 右の数字は [`f`] での各リムの大きさ（[`f::Fe10`] を参照）。`mul(a, b)` は a が 5 倍未満、
-/// b が 3.25 倍未満でなければならないので、大きいほうを左に置いている。[`ifma`] は
-/// `add`・`sub`・`mul` の結果が常に繰り上げ済みなので、順番によらない
 ///
 /// 結果は `p` に上書きする（点8つは [`f`] で 2.5KB あり、値で返すと memcpy の呼び出しになるため）
 #[inline(always)]
@@ -155,7 +154,7 @@ unsafe fn add_niels<F: Field8, const WITH_T: bool>(p: &mut Ext8<F>, q: &Niels8<F
         let pp = p.y.add(&p.x).mul(&q.ypx); // 2.02 倍 × 1 倍
         let mm = p.y.sub(&p.x).mul(&q.ymx); // 3.01 倍 × 1 倍
         let txy = p.t.mul(&q.xy2d); // 1.01 倍 × 2 倍（符号反転した値）
-        let z2 = p.z.add(&p.z); // 2.02 倍
+        let z2 = p.z.double(); // 2.02 倍
         let (x, y) = (pp.sub(&mm), pp.add(&mm)); // 3.01 倍, 2.02 倍
         let (z, t) = (z2.add(&txy), z2.sub(&txy)); // 3.03 倍, 4.02 倍
         if !WITH_T {
@@ -169,11 +168,11 @@ unsafe fn add_niels<F: Field8, const WITH_T: bool>(p: &mut Ext8<F>, q: &Niels8<F
         p.x = t.mul(&x);
         p.y = y.mul(&z);
         p.z = t.mul(&z);
-        p.t = x.mul(&y);
+        p.t = y.mul(&x);
     }
 }
 
-/// 表の1エントリ: y+x, y-x, 2dxy を [`Field8::pack`] した 5 ワードずつと、空きの1ワード。
+/// 表の1エントリ: y+x, y-x, 2dxy（1 行目のみ 2xy）を [`Field8::pack`] した 5 ワードずつと、空きの1ワード。
 /// 128 バイト（キャッシュライン2本）にそろえる
 #[derive(Clone, Copy)]
 #[repr(C, align(64))]
@@ -181,58 +180,80 @@ pub(crate) struct Entry([u64; 16]);
 
 /// [`Table`] と同じ値を [`Field8::pack`] した形で持つテーブル（W = 12 で約 5.8MB）
 pub(crate) struct Table8 {
-    entries: Box<[Entry]>,
-    /// 1行のエントリ数
-    cols: usize,
+    entries: Box<[[Entry; COLS]; ROWS]>,
 }
 
 impl Table8 {
     pub(crate) fn build<F: Field8>() -> Table8 {
         // 51 ビット版は変換にだけ使って捨てる（AVX-512 を使うときは要らないので、共有のものは作らない）
         let table = Table::build();
-        let entries = (0..ROWS * COLS).map(|n| table.entry(n / COLS, n % COLS));
-        Table8::pack::<F>(entries, COLS)
-    }
-
-    fn pack<F: Field8>(entries: impl Iterator<Item = [Fe; 3]>, cols: usize) -> Table8 {
-        let entries = entries
-            .map(|entry| {
+        let mut entries: Box<[[Entry; COLS]; ROWS]> = vec![[Entry([0; 16]); COLS]; ROWS]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+        for (i, row) in entries.iter_mut().enumerate() {
+            for (k, dst) in row.iter_mut().enumerate() {
+                let mut entry = table.entry(i, k);
+                if i == 0 {
+                    entry[2] = row0_xy2(entry[0], entry[1]);
+                }
                 let mut e = Entry([0; 16]);
                 for (f, fe) in entry.into_iter().enumerate() {
                     e.0[5 * f..5 * f + 5].copy_from_slice(&F::pack(fe.reduce()));
                 }
-                e
-            })
-            .collect();
-        Table8 { entries, cols }
+                *dst = e;
+            }
+        }
+        Table8 { entries }
     }
 
     #[inline(always)]
-    fn row(&self, i: usize) -> &[Entry] {
-        &self.entries[i * self.cols..(i + 1) * self.cols]
+    fn row(&self, i: usize) -> &[Entry; COLS] {
+        &self.entries[i]
     }
 }
 
 /// 8鍵ぶんの表の値 `d[k] * 2^(W*i) * B` を集め、レーンにそろえる（負の桁は符号を反転する）。
 /// 8つのエントリをそれぞれ 512 ビット × 2 で読み、8×8 の転置でワードごとのレジスタにする
-/// （`vpgatherqq` で 15 回集めるより速かった）
 #[inline(always)]
-unsafe fn gather<F: Field8>(row: &[Entry], d: &[i16; 8]) -> Niels8<F> {
+unsafe fn gather<F: Field8>(row: &[Entry; COLS], d: &[i16; 8]) -> Niels8<F> {
     unsafe {
-        // |d| ≤ 2^(W-1) < COLS なので行の中
-        let e: [&Entry; 8] = std::array::from_fn(|k| &row[usize::from(d[k].unsigned_abs())]);
-        let mut w = [_mm512_setzero_si512(); 15];
-        for half in 0..2 {
-            let r: [__m512i; 8] =
-                std::array::from_fn(|k| _mm512_load_si512(e[k].0[8 * half..].as_ptr().cast()));
-            let t = transpose8(&r);
-            for q in 0..8.min(15 - 8 * half) {
-                w[8 * half + q] = t[q];
-            }
-        }
+        let p0 = row[usize::from(d[0].unsigned_abs())].0.as_ptr();
+        let p1 = row[usize::from(d[1].unsigned_abs())].0.as_ptr();
+        let p2 = row[usize::from(d[2].unsigned_abs())].0.as_ptr();
+        let p3 = row[usize::from(d[3].unsigned_abs())].0.as_ptr();
+        let p4 = row[usize::from(d[4].unsigned_abs())].0.as_ptr();
+        let p5 = row[usize::from(d[5].unsigned_abs())].0.as_ptr();
+        let p6 = row[usize::from(d[6].unsigned_abs())].0.as_ptr();
+        let p7 = row[usize::from(d[7].unsigned_abs())].0.as_ptr();
+
+        let lo = transpose8(&[
+            _mm512_load_si512(p0.cast()),
+            _mm512_load_si512(p1.cast()),
+            _mm512_load_si512(p2.cast()),
+            _mm512_load_si512(p3.cast()),
+            _mm512_load_si512(p4.cast()),
+            _mm512_load_si512(p5.cast()),
+            _mm512_load_si512(p6.cast()),
+            _mm512_load_si512(p7.cast()),
+        ]);
+        let hi = transpose8(&[
+            _mm512_load_si512(p0.add(8).cast()),
+            _mm512_load_si512(p1.add(8).cast()),
+            _mm512_load_si512(p2.add(8).cast()),
+            _mm512_load_si512(p3.add(8).cast()),
+            _mm512_load_si512(p4.add(8).cast()),
+            _mm512_load_si512(p5.add(8).cast()),
+            _mm512_load_si512(p6.add(8).cast()),
+            _mm512_load_si512(p7.add(8).cast()),
+        ]);
+        let w = [
+            lo[0], lo[1], lo[2], lo[3], lo[4], lo[5], lo[6], lo[7], hi[0], hi[1], hi[2], hi[3],
+            hi[4], hi[5], hi[6],
+        ];
         // 桁の符号ビットがそのまま「負のレーン」のマスクになる
-        let d = _mm512_cvtepi16_epi64(_mm_loadu_si128(d.as_ptr().cast()));
-        let neg = _mm512_cmplt_epi64_mask(d, _mm512_setzero_si512());
+        let dv = _mm512_cvtepi16_epi64(_mm_loadu_si128(d.as_ptr().cast()));
+        let neg = _mm512_cmplt_epi64_mask(dv, _mm512_setzero_si512());
         niels(&w, neg)
     }
 }
@@ -241,33 +262,33 @@ unsafe fn gather<F: Field8>(row: &[Entry], d: &[i16; 8]) -> Niels8<F> {
 #[inline(always)]
 unsafe fn transpose8(r: &[__m512i; 8]) -> [__m512i; 8] {
     unsafe {
-        let t: [__m512i; 8] = std::array::from_fn(|i| {
-            let (a, b) = (r[i / 2 * 2], r[i / 2 * 2 + 1]);
-            match i % 2 {
-                0 => _mm512_unpacklo_epi64(a, b),
-                _ => _mm512_unpackhi_epi64(a, b),
-            }
-        });
-        // t[0..8] = lo(r0,r1), hi(r0,r1), lo(r2,r3), hi(r2,r3), ...
-        let u = [
-            _mm512_shuffle_i64x2::<0x88>(t[0], t[2]),
-            _mm512_shuffle_i64x2::<0x88>(t[1], t[3]),
-            _mm512_shuffle_i64x2::<0xdd>(t[0], t[2]),
-            _mm512_shuffle_i64x2::<0xdd>(t[1], t[3]),
-            _mm512_shuffle_i64x2::<0x88>(t[4], t[6]),
-            _mm512_shuffle_i64x2::<0x88>(t[5], t[7]),
-            _mm512_shuffle_i64x2::<0xdd>(t[4], t[6]),
-            _mm512_shuffle_i64x2::<0xdd>(t[5], t[7]),
-        ];
+        let t0 = _mm512_unpacklo_epi64(r[0], r[1]);
+        let t1 = _mm512_unpackhi_epi64(r[0], r[1]);
+        let t2 = _mm512_unpacklo_epi64(r[2], r[3]);
+        let t3 = _mm512_unpackhi_epi64(r[2], r[3]);
+        let t4 = _mm512_unpacklo_epi64(r[4], r[5]);
+        let t5 = _mm512_unpackhi_epi64(r[4], r[5]);
+        let t6 = _mm512_unpacklo_epi64(r[6], r[7]);
+        let t7 = _mm512_unpackhi_epi64(r[6], r[7]);
+
+        let u0 = _mm512_shuffle_i64x2::<0x88>(t0, t2);
+        let u1 = _mm512_shuffle_i64x2::<0x88>(t1, t3);
+        let u2 = _mm512_shuffle_i64x2::<0xdd>(t0, t2);
+        let u3 = _mm512_shuffle_i64x2::<0xdd>(t1, t3);
+        let u4 = _mm512_shuffle_i64x2::<0x88>(t4, t6);
+        let u5 = _mm512_shuffle_i64x2::<0x88>(t5, t7);
+        let u6 = _mm512_shuffle_i64x2::<0xdd>(t4, t6);
+        let u7 = _mm512_shuffle_i64x2::<0xdd>(t5, t7);
+
         [
-            _mm512_shuffle_i64x2::<0x88>(u[0], u[4]),
-            _mm512_shuffle_i64x2::<0x88>(u[1], u[5]),
-            _mm512_shuffle_i64x2::<0x88>(u[2], u[6]),
-            _mm512_shuffle_i64x2::<0x88>(u[3], u[7]),
-            _mm512_shuffle_i64x2::<0xdd>(u[0], u[4]),
-            _mm512_shuffle_i64x2::<0xdd>(u[1], u[5]),
-            _mm512_shuffle_i64x2::<0xdd>(u[2], u[6]),
-            _mm512_shuffle_i64x2::<0xdd>(u[3], u[7]),
+            _mm512_shuffle_i64x2::<0x88>(u0, u4),
+            _mm512_shuffle_i64x2::<0x88>(u1, u5),
+            _mm512_shuffle_i64x2::<0x88>(u2, u6),
+            _mm512_shuffle_i64x2::<0x88>(u3, u7),
+            _mm512_shuffle_i64x2::<0xdd>(u0, u4),
+            _mm512_shuffle_i64x2::<0xdd>(u1, u5),
+            _mm512_shuffle_i64x2::<0xdd>(u2, u6),
+            _mm512_shuffle_i64x2::<0xdd>(u3, u7),
         ]
     }
 }
@@ -295,7 +316,11 @@ impl CtTable8 {
         assert!(groups <= 16, "表引きのマスクは 16 組まで");
         let entries: Vec<[u64; 15]> = ct::table(w)
             .into_iter()
-            .map(|entry| {
+            .enumerate()
+            .map(|(idx, mut entry)| {
+                if idx < cols {
+                    entry[2] = row0_xy2(entry[0], entry[1]);
+                }
                 let mut words = [0u64; 15];
                 for (f, fe) in entry.into_iter().enumerate() {
                     words[5 * f..5 * f + 5].copy_from_slice(&F::pack(fe.reduce()));
@@ -327,43 +352,64 @@ impl CtTable8 {
     }
 }
 
-/// [`gather`] の定数時間版: `i` 行目の全エントリを読み込み、`vpermt2q`（2本のレジスタの 16 個から、
-/// レーンごとの番号で1つを選ぶ）で |d| - 1 番目を選ぶ。16 個の組が複数あれば全部の組で選び、
-/// 番号の組と一致したレーンにだけ移す。桁が 0 のレーンは 0 番目のエントリにする。
+/// [`gather`] の定数時間版: `i` 行目の全エントリを読み込み、ゼロマスク付き `vpermt2q` で |d| - 1 番目を選ぶ。
+/// `abs == 0` のとき `idx = -1`、`idx >> 4 = 0x0fff_ffff_ffff_ffff` となってどの組 `0..G` とも一致しないため、
+/// `is_zero` と `in_group[0..G]` は排他的になり、全組の `vpermt2q {k}{z}` を並列に走らせて `vporq` / `vpternlogq` で合成できる。
 /// 読む場所と命令の列は桁の値によらない
 #[inline(always)]
-unsafe fn select_ct<F: Field8>(table: &CtTable8, i: usize, d: &[i16; 8]) -> Niels8<F> {
+unsafe fn select_ct<F: Field8, const G: usize>(
+    table: &CtTable8,
+    i: usize,
+    d: &[i16; 8],
+) -> Niels8<F> {
     unsafe {
-        let d = _mm512_cvtepi16_epi64(_mm_loadu_si128(d.as_ptr().cast()));
-        let neg = _mm512_cmplt_epi64_mask(d, _mm512_setzero_si512());
-        let abs = _mm512_abs_epi64(d);
-        let is_zero = _mm512_cmpeq_epi64_mask(abs, _mm512_setzero_si512());
-        // vpermt2q は番号の下 4 ビットだけを使う。桁が 0 のレーンの番号（-1）は、最後に上書きする
+        let zero512 = _mm512_setzero_si512();
+        let dv = _mm512_cvtepi16_epi64(_mm_loadu_si128(d.as_ptr().cast()));
+        let neg = _mm512_cmplt_epi64_mask(dv, zero512);
+        let abs = _mm512_abs_epi64(dv);
+        let is_zero = _mm512_cmpeq_epi64_mask(abs, zero512);
         let idx = _mm512_sub_epi64(abs, _mm512_set1_epi64(1));
         let group = _mm512_srli_epi64::<4>(idx);
-        let groups = table.groups;
-        let mut in_group = [0 as __mmask8; 16];
-        for (c, k) in in_group.iter_mut().enumerate().take(groups) {
-            *k = _mm512_cmpeq_epi64_mask(group, _mm512_set1_epi64(c as i64));
+
+        let mut in_group = [0 as __mmask8; G];
+        for c in 0..G {
+            in_group[c] = _mm512_cmpeq_epi64_mask(group, _mm512_set1_epi64(c as i64));
         }
-        let zero = &table.zero[i];
-        let words = &table.perm[i * 15 * groups * 2..(i + 1) * 15 * groups * 2];
-        let mut w = [_mm512_setzero_si512(); 15];
+
+        let zero_row = &table.zero[i];
+        let words = &table.perm[i * 15 * G * 2..(i + 1) * 15 * G * 2];
+        let mut w = [zero512; 15];
         for q in 0..15 {
-            let g = &words[q * groups * 2..(q + 1) * groups * 2];
-            let pick = |c: usize| {
-                let (lo, hi) = (g[2 * c].0.as_ptr(), g[2 * c + 1].0.as_ptr());
-                _mm512_permutex2var_epi64(
-                    _mm512_load_si512(lo.cast()),
+            let base = words.as_ptr().add(q * G * 2);
+            let mut r = _mm512_maskz_set1_epi64(is_zero, zero_row[q].cast_signed());
+            let mut c = 0;
+            while c + 2 <= G {
+                let p0 = _mm512_maskz_permutex2var_epi64(
+                    in_group[c],
+                    _mm512_load_si512((*base.add(2 * c)).0.as_ptr().cast()),
                     idx,
-                    _mm512_load_si512(hi.cast()),
-                )
-            };
-            let mut r = pick(0);
-            for c in 1..groups {
-                r = _mm512_mask_mov_epi64(r, in_group[c], pick(c));
+                    _mm512_load_si512((*base.add(2 * c + 1)).0.as_ptr().cast()),
+                );
+                let p1 = _mm512_maskz_permutex2var_epi64(
+                    in_group[c + 1],
+                    _mm512_load_si512((*base.add(2 * c + 2)).0.as_ptr().cast()),
+                    idx,
+                    _mm512_load_si512((*base.add(2 * c + 3)).0.as_ptr().cast()),
+                );
+                // 0xfe = A | B | C（3入力 OR を1命令で合成する）
+                r = _mm512_ternarylogic_epi64::<0xfe>(r, p0, p1);
+                c += 2;
             }
-            w[q] = _mm512_mask_set1_epi64(r, is_zero, zero[q] as i64);
+            if c < G {
+                let p0 = _mm512_maskz_permutex2var_epi64(
+                    in_group[c],
+                    _mm512_load_si512((*base.add(2 * c)).0.as_ptr().cast()),
+                    idx,
+                    _mm512_load_si512((*base.add(2 * c + 1)).0.as_ptr().cast()),
+                );
+                r = _mm512_or_si512(r, p0);
+            }
+            w[q] = r;
         }
         niels(&w, neg)
     }
@@ -373,8 +419,9 @@ unsafe fn select_ct<F: Field8>(table: &CtTable8, i: usize, d: &[i16; 8]) -> Niel
 #[inline(always)]
 unsafe fn niels<F: Field8>(w: &[__m512i; 15], neg: __mmask8) -> Niels8<F> {
     unsafe {
-        let field = |r: usize| F::unpack(w[r..].first_chunk().expect("15 ワードのうち 5 個"));
-        let (ypx, ymx, xy2d) = (field(0), field(5), field(10));
+        let ypx = F::unpack(&[w[0], w[1], w[2], w[3], w[4]]);
+        let ymx = F::unpack(&[w[5], w[6], w[7], w[8], w[9]]);
+        let xy2d = F::unpack(&[w[10], w[11], w[12], w[13], w[14]]);
         // -P = (-x, y): y+x と y-x を入れ替え、2dxy を反転する
         Niels8 {
             ypx: F::blend(neg, &ypx, &ymx),
@@ -386,7 +433,7 @@ unsafe fn niels<F: Field8>(w: &[__m512i; 15], neg: __mmask8) -> Niels8<F> {
 
 /// 8鍵ぶんの表の値（1エントリ = キャッシュライン2本）を L1 に読み込み始める
 #[inline(always)]
-unsafe fn prefetch(row: &[Entry], d: &[i16; 8]) {
+unsafe fn prefetch(row: &[Entry; COLS], d: &[i16; 8]) {
     unsafe {
         for &x in d {
             let p: *const i8 = (&raw const row[usize::from(x.unsigned_abs())]).cast();
@@ -396,9 +443,6 @@ unsafe fn prefetch(row: &[Entry], d: &[i16; 8]) {
     }
 }
 
-/// `i` 行目の `g` 番目の8鍵の次（同じ行の次の8鍵、行の最後なら次の行の最初の8鍵）が使う表の値を
-/// 読み始める。表は L2 に収まらず、1回の加算は数百サイクルかかるので、1つ先を読んでおけば
-/// 待ち時間を計算に重ねられる
 #[inline(always)]
 unsafe fn prefetch_next<const N: usize>(
     table: &Table8,
@@ -418,37 +462,40 @@ unsafe fn prefetch_next<const N: usize>(
     }
 }
 
-/// [`Table::mul_base_batch`] の最後の加算の前まで（8鍵ずつの組の点と、最後の行の桁を返す）
+/// [`Table::mul_base_batch`] の最後の加算の前まで（事前確保した `acc` に 8 鍵ずつの組の点を書き、最後の行の桁を返す）
 #[inline(always)]
 unsafe fn mul_base_until_last<F: Field8, const N: usize>(
     table: &Table8,
     scalars: &[[u8; 32]; N],
-) -> (Vec<Ext8<F>>, [i16; N]) {
+    acc: &mut [Ext8<F>],
+) -> [i16; N] {
     unsafe {
         const { assert!(N > 0 && N.is_multiple_of(8)) };
-        // digits[i][k] = k 番目の鍵の i 桁目
-        let mut digits = [[0i16; N]; ROWS];
+        let mut digits = std::mem::MaybeUninit::<[[i16; N]; ROWS]>::uninit();
+        let digits_ptr = digits.as_mut_ptr().cast::<[i16; N]>();
         for (k, s) in scalars.iter().enumerate() {
-            for (i, d) in signed_digits(s).into_iter().enumerate() {
-                digits[i][k] = d;
+            let ds = signed_digits(s);
+            for i in 0..ROWS {
+                (*digits_ptr.add(i)).as_mut_ptr().add(k).write(ds[i]);
             }
         }
-        // 1行目は単位元への加算なので、表の値をそのまま座標にする
-        let mut acc: Vec<Ext8<F>> = Vec::with_capacity(N / 8);
-        let row = table.row(0);
-        for (g, d) in digits[0].as_chunks::<8>().0.iter().enumerate() {
-            prefetch_next(table, &digits, 0, g);
-            acc.push(to_extended(&gather::<F>(row, d)));
+        let digits = digits.assume_init_ref();
+        let groups = N / 8;
+        let row0 = table.row(0);
+        let ds0 = digits[0].as_chunks::<8>().0;
+        for g in 0..groups {
+            prefetch_next(table, digits, 0, g);
+            acc[g] = to_extended(&gather::<F>(row0, &ds0[g]));
         }
-        // 桁が 0 のレーンは単位元（表の0列目）を足す。8レーンまとめて計算するので飛ばさない
         for i in 1..ROWS - 1 {
             let row = table.row(i);
-            for (g, (a, d)) in acc.iter_mut().zip(digits[i].as_chunks::<8>().0).enumerate() {
-                prefetch_next(table, &digits, i, g);
-                add_niels::<F, true>(a, &gather(row, d));
+            let ds = digits[i].as_chunks::<8>().0;
+            for g in 0..groups {
+                prefetch_next(table, digits, i, g);
+                add_niels::<F, true>(&mut acc[g], &gather(row, &ds[g]));
             }
         }
-        (acc, digits[ROWS - 1])
+        digits[ROWS - 1]
     }
 }
 
@@ -457,20 +504,22 @@ unsafe fn mul_base_until_last<F: Field8, const N: usize>(
 unsafe fn mul_base_batch<F: Field8, const N: usize>(
     table: &Table8,
     scalars: &[[u8; 32]; N],
+    acc: &mut [Ext8<F>],
     out: &mut [Extended; N],
 ) {
     unsafe {
-        let (mut acc, last) = mul_base_until_last::<F, N>(table, scalars);
+        let last = mul_base_until_last::<F, N>(table, scalars, acc);
         let row = table.row(ROWS - 1);
-        for ((p, d), o) in acc
-            .iter_mut()
-            .zip(last.as_chunks::<8>().0)
-            .zip(out.as_chunks_mut::<8>().0)
-        {
-            add_niels::<F, false>(p, &gather(row, d));
+        let last_chunks = last.as_chunks::<8>().0;
+        for g in 0..N / 8 {
+            if g + 1 < N / 8 {
+                prefetch(row, &last_chunks[g + 1]);
+            }
+            let p = &mut acc[g];
+            add_niels::<F, false>(p, &gather(row, &last_chunks[g]));
             let (x, y, z, t) = (p.x.lanes(), p.y.lanes(), p.z.lanes(), p.t.lanes());
             for k in 0..8 {
-                o[k] = Extended {
+                out[8 * g + k] = Extended {
                     x: x[k],
                     y: y[k],
                     z: z[k],
@@ -481,58 +530,58 @@ unsafe fn mul_base_batch<F: Field8, const N: usize>(
     }
 }
 
-/// [`mul_base_batch`] に続けて、1/Z と y の圧縮形式まで8鍵ずつ計算する（`N` は 8 の倍数。[`compress`]）
+/// [`mul_base_batch`] に続けて、1/Z と y の圧縮形式まで8鍵ずつ計算する（アロケーションなし）
 #[inline(always)]
 unsafe fn mul_base_compress<F: Field8, const N: usize>(
     table: &Table8,
     scalars: &[[u8; 32]; N],
+    acc: &mut [Ext8<F>],
     ys: &mut [[u8; 32]; N],
     xs: &mut [Fe; N],
     xds: &mut [Fe; N],
 ) {
     unsafe {
-        let (mut acc, last) = mul_base_until_last::<F, N>(table, scalars);
+        let last = mul_base_until_last::<F, N>(table, scalars, acc);
         let row = table.row(ROWS - 1);
-        for (p, d) in acc.iter_mut().zip(last.as_chunks::<8>().0) {
-            add_niels::<F, false>(p, &gather(row, d));
+        let last_chunks = last.as_chunks::<8>().0;
+        let mut prod_z = F::zeroed();
+        for g in 0..N / 8 {
+            if g + 1 < N / 8 {
+                prefetch(row, &last_chunks[g + 1]);
+            }
+            let p = &mut acc[g];
+            add_niels::<F, false>(p, &gather(row, &last_chunks[g]));
+            if g == 0 {
+                prod_z = p.z;
+            } else {
+                let next_prod = prod_z.mul(&p.z);
+                p.y = p.y.mul(&prod_z);
+                prod_z = next_prod;
+            }
         }
-        compress::<F, N>(&acc, ys, xs, xds);
+        finish_compress::<F, N>(acc, &prod_z, ys, xs, xds);
     }
 }
 
-/// 8鍵ずつの組の点（最後の加算の分数の形）から、1/Z と y の圧縮形式を計算する。
-/// `ys[k]` は k 番目の公開鍵の圧縮形式で x の符号のビットを 0 にしたもの、`xs[k]`・`xds[k]` は
-/// 符号を後から計算するための x の分子と分母（x = X/T）。
-///
-/// 1/Z は Montgomery の一括逆元をレーンごとに（8本の鎖を並べて）する: 組を順に掛けた積の逆元を
-/// 1回だけ計算し、後ろの組から 1/Z を取り出す
+/// `acc[g].y` に `y_g * Π_{j<g} z_j`（`g == 0` は `y_0`）が入った状態と全体の積 `prod_z` から、
+/// 逆元 1 回で全鍵の `ys`・`xs`・`xds` を書き出す（`prefix` 配列もヒープ確保も不要）
 #[inline(always)]
-unsafe fn compress<F: Field8, const N: usize>(
+unsafe fn finish_compress<F: Field8, const N: usize>(
     acc: &[Ext8<F>],
+    prod_z: &F,
     ys: &mut [[u8; 32]; N],
     xs: &mut [Fe; N],
     xds: &mut [Fe; N],
 ) {
     unsafe {
-        // prefix[g] = 0〜g 番目の組の Z の積（レーンごと）
-        let mut prefix: Vec<F> = Vec::with_capacity(N / 8);
-        for (g, p) in acc.iter().enumerate() {
-            prefix.push(match g {
-                0 => p.z,
-                _ => prefix[g - 1].mul(&p.z),
-            });
-        }
-        let mut inv = invert(&prefix[N / 8 - 1]);
+        let mut inv = invert(prod_z);
         for g in (0..N / 8).rev() {
             let p = &acc[g];
-            let zinv = match g {
-                0 => inv,
-                _ => inv.mul(&prefix[g - 1]),
-            };
+            let y_fe = p.y.mul(&inv);
             if g > 0 {
                 inv = inv.mul(&p.z);
             }
-            let (y, x, xd) = (p.y.mul(&zinv).lanes(), p.x.lanes(), p.t.lanes());
+            let (y, x, xd) = (y_fe.lanes(), p.x.lanes(), p.t.lanes());
             for k in 0..8 {
                 ys[8 * g + k] = y[k].to_bytes();
                 xs[8 * g + k] = x[k];
@@ -542,52 +591,68 @@ unsafe fn compress<F: Field8, const N: usize>(
     }
 }
 
-/// 定数時間の倍算（[`ct`]。幅 `W`、行数 `R`）で、8鍵ずつの組の点を最後の加算まで（T は計算しない）
+/// 定数時間の倍算（[`ct`]。幅 `W`、行数 `R`、組数 `G`）の最後の加算の前まで
 #[inline(always)]
-unsafe fn points_ct<F: Field8, const W: usize, const R: usize, const N: usize>(
+unsafe fn accumulate_ct_until_last<
+    F: Field8,
+    const W: usize,
+    const R: usize,
+    const G: usize,
+    const N: usize,
+>(
     table: &CtTable8,
     scalars: &[[u8; 32]; N],
-) -> Vec<Ext8<F>> {
+    acc: &mut [Ext8<F>],
+) -> [i16; N] {
     unsafe {
         const { assert!(N > 0 && N.is_multiple_of(8)) };
-        // digits[i][k] = k 番目の鍵の i 桁目
-        let mut digits = [[0i16; N]; R];
+        let mut digits = std::mem::MaybeUninit::<[[i16; N]; R]>::uninit();
+        let digits_ptr = digits.as_mut_ptr().cast::<[i16; N]>();
         for (k, s) in scalars.iter().enumerate() {
-            for (i, d) in ct::digits::<W, R>(s).into_iter().enumerate() {
-                digits[i][k] = d;
+            let ds = ct::digits::<W, R>(s);
+            for i in 0..R {
+                (*digits_ptr.add(i)).as_mut_ptr().add(k).write(ds[i]);
             }
         }
-        let mut acc: Vec<Ext8<F>> = digits[0]
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|d| to_extended(&select_ct::<F>(table, 0, d)))
-            .collect();
-        for (i, ds) in digits.iter().enumerate().take(R - 1).skip(1) {
-            for (a, d) in acc.iter_mut().zip(ds.as_chunks::<8>().0) {
-                add_niels::<F, true>(a, &select_ct(table, i, d));
+        let digits = digits.assume_init_ref();
+        let groups = N / 8;
+        let ds0 = digits[0].as_chunks::<8>().0;
+        for g in 0..groups {
+            acc[g] = to_extended(&select_ct::<F, G>(table, 0, &ds0[g]));
+        }
+        for i in 1..R - 1 {
+            let ds = digits[i].as_chunks::<8>().0;
+            for g in 0..groups {
+                add_niels::<F, true>(&mut acc[g], &select_ct::<F, G>(table, i, &ds[g]));
             }
         }
-        for (a, d) in acc.iter_mut().zip(digits[R - 1].as_chunks::<8>().0) {
-            add_niels::<F, false>(a, &select_ct(table, R - 1, d));
-        }
-        acc
+        digits[R - 1]
     }
 }
 
-/// [`mul_base_batch`] の定数時間版（表は [`CtTable8::build`] で幅 `W` のもの）
+/// [`mul_base_batch`] の定数時間版
 #[inline(always)]
-unsafe fn mul_base_batch_ct<F: Field8, const W: usize, const R: usize, const N: usize>(
+unsafe fn mul_base_batch_ct<
+    F: Field8,
+    const W: usize,
+    const R: usize,
+    const G: usize,
+    const N: usize,
+>(
     table: &CtTable8,
     scalars: &[[u8; 32]; N],
+    acc: &mut [Ext8<F>],
     out: &mut [Extended; N],
 ) {
     unsafe {
-        let acc = points_ct::<F, W, R, N>(table, scalars);
-        for (p, o) in acc.iter().zip(out.as_chunks_mut::<8>().0) {
+        let last = accumulate_ct_until_last::<F, W, R, G, N>(table, scalars, acc);
+        let last_chunks = last.as_chunks::<8>().0;
+        for g in 0..N / 8 {
+            let p = &mut acc[g];
+            add_niels::<F, false>(p, &select_ct::<F, G>(table, R - 1, &last_chunks[g]));
             let (x, y, z, t) = (p.x.lanes(), p.y.lanes(), p.z.lanes(), p.t.lanes());
             for k in 0..8 {
-                o[k] = Extended {
+                out[8 * g + k] = Extended {
                     x: x[k],
                     y: y[k],
                     z: z[k],
@@ -598,39 +663,67 @@ unsafe fn mul_base_batch_ct<F: Field8, const W: usize, const R: usize, const N: 
     }
 }
 
-/// [`mul_base_compress`] の定数時間版（表は [`CtTable8::build`] で幅 `W` のもの）
+/// [`mul_base_compress`] の定数時間版（アロケーションなし）
 #[inline(always)]
-unsafe fn mul_base_compress_ct<F: Field8, const W: usize, const R: usize, const N: usize>(
+unsafe fn mul_base_compress_ct<
+    F: Field8,
+    const W: usize,
+    const R: usize,
+    const G: usize,
+    const N: usize,
+>(
     table: &CtTable8,
     scalars: &[[u8; 32]; N],
+    acc: &mut [Ext8<F>],
     ys: &mut [[u8; 32]; N],
     xs: &mut [Fe; N],
     xds: &mut [Fe; N],
 ) {
     unsafe {
-        let acc = points_ct::<F, W, R, N>(table, scalars);
-        compress::<F, N>(&acc, ys, xs, xds);
+        let last = accumulate_ct_until_last::<F, W, R, G, N>(table, scalars, acc);
+        let last_chunks = last.as_chunks::<8>().0;
+        let mut prod_z = F::zeroed();
+        for g in 0..N / 8 {
+            let p = &mut acc[g];
+            add_niels::<F, false>(p, &select_ct::<F, G>(table, R - 1, &last_chunks[g]));
+            if g == 0 {
+                prod_z = p.z;
+            } else {
+                let next_prod = prod_z.mul(&p.z);
+                p.y = p.y.mul(&prod_z);
+                prod_z = next_prod;
+            }
+        }
+        finish_compress::<F, N>(acc, &prod_z, ys, xs, xds);
     }
 }
 
-/// 1/a = a^(p-2)（レーンごと。field.rs の invert と同じ加算連鎖で、2乗は乗算でする）
+#[inline(always)]
+unsafe fn pow2k<F: Field8>(mut x: F, k: usize) -> F {
+    unsafe {
+        for _ in 0..k {
+            x = x.square();
+        }
+        x
+    }
+}
+
+/// 1/a = a^(p-2)（レーンごと。専用の `Field8::square` と `#[inline(always)]` ループで展開させる）
 #[inline(always)]
 unsafe fn invert<F: Field8>(a: &F) -> F {
     unsafe {
-        let sq = |x: &F| x.mul(x);
-        let pow2k = |x: &F, k: usize| (0..k).fold(*x, |x, _| sq(&x));
-        let a2 = sq(a);
-        let a9 = sq(&sq(&a2)).mul(a);
+        let a2 = a.square();
+        let a9 = a2.square().square().mul(a);
         let a11 = a9.mul(&a2);
-        let a_5_0 = sq(&a11).mul(&a9);
-        let a_10_0 = pow2k(&a_5_0, 5).mul(&a_5_0);
-        let a_20_0 = pow2k(&a_10_0, 10).mul(&a_10_0);
-        let a_40_0 = pow2k(&a_20_0, 20).mul(&a_20_0);
-        let a_50_0 = pow2k(&a_40_0, 10).mul(&a_10_0);
-        let a_100_0 = pow2k(&a_50_0, 50).mul(&a_50_0);
-        let a_200_0 = pow2k(&a_100_0, 100).mul(&a_100_0);
-        let a_250_0 = pow2k(&a_200_0, 50).mul(&a_50_0);
-        pow2k(&a_250_0, 5).mul(&a11)
+        let a_5_0 = a11.square().mul(&a9);
+        let a_10_0 = pow2k(a_5_0, 5).mul(&a_5_0);
+        let a_20_0 = pow2k(a_10_0, 10).mul(&a_10_0);
+        let a_40_0 = pow2k(a_20_0, 20).mul(&a_20_0);
+        let a_50_0 = pow2k(a_40_0, 10).mul(&a_10_0);
+        let a_100_0 = pow2k(a_50_0, 50).mul(&a_50_0);
+        let a_200_0 = pow2k(a_100_0, 100).mul(&a_100_0);
+        let a_250_0 = pow2k(a_200_0, 50).mul(&a_50_0);
+        pow2k(a_250_0, 5).mul(&a11)
     }
 }
 

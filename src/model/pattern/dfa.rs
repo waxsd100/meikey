@@ -45,6 +45,8 @@ pub struct Dfa {
     trans: Box<[u16]>,
     /// 状態 s で文字列が終わると一致するか
     eoi: Box<[bool]>,
+    /// どの文字を読んでも抜け出せず一致もしない行き止まり状態（無ければ `u16::MAX`）
+    dead: u16,
 }
 
 impl Dfa {
@@ -101,9 +103,18 @@ impl Dfa {
             }
             eoi.push(dfa.is_match_state(dfa.next_eoi_state(s)));
         }
+        let dead = (1..eoi.len())
+            .find(|&s| {
+                !eoi[s]
+                    && trans[s * 64..(s + 1) * 64]
+                        .iter()
+                        .all(|&t| usize::from(t) == s)
+            })
+            .map_or(u16::MAX, |s| s as u16);
         Ok(Dfa {
             trans: trans.into(),
             eoi: eoi.into(),
+            dead,
         })
     }
 
@@ -120,11 +131,15 @@ impl Dfa {
     /// 6 ビットの値の並び `values`（判定の範囲の全部）が一致するか
     #[inline]
     pub fn is_match_values(&self, values: impl IntoIterator<Item = u8>) -> bool {
+        let dead = self.dead;
         let mut s = START;
         for v in values {
             s = self.next(s, v);
             if s == ACCEPT {
                 return true;
+            }
+            if s == dead {
+                return false;
             }
         }
         self.eoi[usize::from(s)]
@@ -145,18 +160,36 @@ impl Dfa {
     #[inline]
     pub fn is_match_either(&self, b64: &PublicB64, pos: usize, alt: u8) -> bool {
         let value = |c: u8| VALUE[usize::from(c)] & 63;
+        let dead = self.dead;
         let mut s = START;
         for &c in &b64[SEARCH_START..pos] {
             s = self.next(s, value(c));
+            if s == ACCEPT {
+                return true;
+            }
+            if s == dead {
+                return false;
+            }
         }
-        [b64[pos], alt].into_iter().any(|c| {
-            let rest = b64[pos + 1..].iter().map(|&c| value(c));
-            let mut t = self.next(s, value(c));
-            for v in rest {
-                t = self.next(t, v);
+        let t0 = self.next(s, value(b64[pos]));
+        let t1 = self.next(s, value(alt));
+        let step_rest = |mut t: u16| {
+            for &c in &b64[pos + 1..] {
+                if t == ACCEPT {
+                    return true;
+                }
+                if t == dead {
+                    return false;
+                }
+                t = self.next(t, value(c));
             }
             t == ACCEPT || self.eoi[usize::from(t)]
-        })
+        };
+        if t0 == t1 {
+            step_rest(t0)
+        } else {
+            step_rest(t0) || step_rest(t1)
+        }
     }
 
     /// 1つの鍵で一致する確率。判定の範囲の最初の文字は A〜P の 16 通り、ほかの文字は 64 通りが同じ確率で出るとして、

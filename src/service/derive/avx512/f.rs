@@ -3,10 +3,9 @@
 //! この世代の 512 ビットの乗算は `vpmuludq`（32×32→64 ビット）だけなので、積の和が 64 ビットに
 //! 収まるようリムを 25.5 ビットにする（偶数番目のリムは 26 ビット、奇数番目は 25 ビット。値は
 //! `Σ l[i]·2^⌈25.5·i⌉`）。式は [`crate::service::derive::avx2`] と同じで、1 命令で 8 鍵ぶん進む。
-//! 表には隣り合う2リムを 64 ビットの1ワードに入れておき（下位 32 ビットに偶数番目、上位に奇数番目）、
-//! `vpgatherqq` 1 命令で8鍵の2リムを読む。
+//! 2乗は対称性を使って乗算を 109 回から 60 回に減らしている。
 
-use super::{Avx512, CtTable8, Field8, Table8};
+use super::{Avx512, CtTable8, Ext8, Field8, Table8};
 use crate::service::derive::comb::Extended;
 use crate::service::derive::ct;
 use crate::service::derive::field::Fe;
@@ -47,9 +46,10 @@ const fn split(l: [u64; 5]) -> [u64; 10] {
 /// tests の proptest で、この境界ちょうどまで検証している）:
 /// - `mul(a, b)`: a は 5 倍未満、b は 3.25 倍未満（b のリムを 19 倍しても 32 ビットに収まり、
 ///   積の和が 64 ビットに収まる）
+/// - `square(a)`: a は 1.5 倍未満（38a が 32 ビットに収まり、`mul(a, a)` とビット単位で一致）
 /// - `sub(a, b)`, `neg_masked`: b（反転する値）は 1.5 倍未満（2p を足してから引くので負にならない）
 ///
-/// `mul` と `carry` の結果は 1.01 倍未満になる。
+/// `mul`・`square`・`carry` の結果は 1.01 倍未満になる。
 #[derive(Clone, Copy)]
 pub(crate) struct Fe10([__m512i; 10]);
 
@@ -79,7 +79,6 @@ unsafe fn row(c: &mut [__m512i; 10], a_even: __m512i, a_odd: __m512i, bs: [__m51
 #[inline(always)]
 unsafe fn carry(mut c: [__m512i; 10]) -> Fe10 {
     unsafe {
-        // ループにすると展開されず、添字の範囲検査と分岐が残るので書き下す
         carry_step(&mut c, 0);
         carry_step(&mut c, 4);
         carry_step(&mut c, 1);
@@ -118,6 +117,11 @@ unsafe fn carry_step(c: &mut [__m512i; 10], k: usize) {
 }
 
 impl Field8 for Fe10 {
+    fn zeroed() -> Fe10 {
+        // SAFETY: __m512i は全ビット 0 が有効な値
+        Fe10(unsafe { std::mem::zeroed() })
+    }
+
     /// 下位 32 ビットに偶数番目のリム、上位 32 ビットに奇数番目のリム
     fn pack(l: [u64; 5]) -> [u64; 5] {
         let s = split(l);
@@ -153,6 +157,11 @@ impl Field8 for Fe10 {
         }
     }
 
+    #[inline(always)]
+    unsafe fn double(&self) -> Fe10 {
+        unsafe { self.add(self) }
+    }
+
     /// a + 2p - b
     #[inline(always)]
     unsafe fn sub(&self, b: &Fe10) -> Fe10 {
@@ -170,9 +179,6 @@ impl Field8 for Fe10 {
     unsafe fn mul(&self, b: &Fe10) -> Fe10 {
         unsafe {
             let (a, b) = (&self.0, &b.0);
-            // 2^255 = 19 (mod p) なので、桁あふれ分は 19 倍して下に回す。
-            // 奇数番目のリムどうしの積は、桁の位置が半ビットずつずれるので 2 倍して合わせる。
-            // c[k] = Σ a[i]·b[k-i]（k-i < 0 なら b[k-i+10]·19）。ループだと展開されないので書き下す
             let nineteen = _mm512_set1_epi64(19);
             let mut b19 = [_mm512_setzero_si512(); 10];
             for j in 1..10 {
@@ -182,13 +188,19 @@ impl Field8 for Fe10 {
             for i in (1..10).step_by(2) {
                 a2[i] = _mm512_add_epi64(a[i], a[i]);
             }
-            let mut c = [_mm512_setzero_si512(); 10];
-            row(
-                &mut c,
-                a[0],
-                a[0],
-                [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9]],
-            );
+            let a0 = a[0];
+            let mut c = [
+                _mm512_mul_epu32(a0, b[0]),
+                _mm512_mul_epu32(a0, b[1]),
+                _mm512_mul_epu32(a0, b[2]),
+                _mm512_mul_epu32(a0, b[3]),
+                _mm512_mul_epu32(a0, b[4]),
+                _mm512_mul_epu32(a0, b[5]),
+                _mm512_mul_epu32(a0, b[6]),
+                _mm512_mul_epu32(a0, b[7]),
+                _mm512_mul_epu32(a0, b[8]),
+                _mm512_mul_epu32(a0, b[9]),
+            ];
             row(
                 &mut c,
                 a2[1],
@@ -263,6 +275,61 @@ impl Field8 for Fe10 {
         }
     }
 
+    /// `i <= j` の 55 組にまとめた 2 乗（GPU カーネルの `fe_sq` と同じ式。19 倍は `j >= 5`、38 倍は `j = 7, 9` のみ使う）
+    #[inline(always)]
+    unsafe fn square(&self) -> Fe10 {
+        unsafe {
+            let a = &self.0;
+            let nineteen = _mm512_set1_epi64(19);
+            let mut a2 = [_mm512_setzero_si512(); 10];
+            for i in 0..10 {
+                a2[i] = _mm512_add_epi64(a[i], a[i]);
+            }
+            let mut a19 = [_mm512_setzero_si512(); 10];
+            for j in 5..10 {
+                a19[j] = _mm512_mul_epu32(a[j], nineteen);
+            }
+            let a38_7 = _mm512_add_epi64(a19[7], a19[7]);
+            let a38_9 = _mm512_add_epi64(a19[9], a19[9]);
+
+            // i = 0 の 10 項で c[0..10] を初期化する
+            let mut c = [
+                _mm512_mul_epu32(a[0], a[0]),
+                _mm512_mul_epu32(a2[0], a[1]),
+                _mm512_mul_epu32(a2[0], a[2]),
+                _mm512_mul_epu32(a2[0], a[3]),
+                _mm512_mul_epu32(a2[0], a[4]),
+                _mm512_mul_epu32(a2[0], a[5]),
+                _mm512_mul_epu32(a2[0], a[6]),
+                _mm512_mul_epu32(a2[0], a[7]),
+                _mm512_mul_epu32(a2[0], a[8]),
+                _mm512_mul_epu32(a2[0], a[9]),
+            ];
+            for i in 1..10usize {
+                for j in i..10usize {
+                    let wrap = i + j >= 10;
+                    let both_odd = !i.is_multiple_of(2) && !j.is_multiple_of(2);
+                    let coef = (if i != j { 2 } else { 1 }) * (if both_odd { 2 } else { 1 });
+                    let l = if coef >= 2 { a2[i] } else { a[i] };
+                    let r = if wrap {
+                        if coef == 4 {
+                            if j == 7 { a38_7 } else { a38_9 }
+                        } else {
+                            a19[j]
+                        }
+                    } else if coef == 4 {
+                        a2[j]
+                    } else {
+                        a[j]
+                    };
+                    let k = (i + j) % 10;
+                    c[k] = _mm512_add_epi64(c[k], _mm512_mul_epu32(l, r));
+                }
+            }
+            carry(c)
+        }
+    }
+
     #[inline(always)]
     unsafe fn carry(&self) -> Fe10 {
         unsafe { carry(self.0) }
@@ -293,16 +360,21 @@ impl Field8 for Fe10 {
     }
 
     /// 隣り合う2リムをまとめて 51 ビットのリムにする（`l[2i] + l[2i+1]·2^26`）
+    #[inline(always)]
     fn lanes(&self) -> [Fe; 8] {
         // SAFETY: __m512i と [u64; 8] は同じ大きさで、どんなビット列も有効な値
-        let l = self
-            .0
-            .map(|v| unsafe { std::mem::transmute::<__m512i, [u64; 8]>(v) });
-        std::array::from_fn(|k| {
-            Fe(std::array::from_fn(|i| {
-                l[2 * i][k] + (l[2 * i + 1][k] << 26)
-            }))
-        })
+        let l: [[u64; 8]; 10] = unsafe { std::mem::transmute(self.0) };
+        let mut out = [Fe::ZERO; 8];
+        for k in 0..8 {
+            out[k] = Fe([
+                l[0][k] + (l[1][k] << 26),
+                l[2][k] + (l[3][k] << 26),
+                l[4][k] + (l[5][k] << 26),
+                l[6][k] + (l[7][k] << 26),
+                l[8][k] + (l[9][k] << 26),
+            ]);
+        }
+        out
     }
 }
 
@@ -320,40 +392,50 @@ pub fn mul_base_batch<const N: usize>(
     out: &mut [Extended; N],
 ) {
     let _ = avx512;
+    let mut acc = vec![Ext8::zeroed(); N / 8];
     // SAFETY: Avx512 があるので、CPU は下の target_feature の命令に対応している
-    unsafe { run(&TABLE, scalars, out) }
+    unsafe { run(&TABLE, scalars, &mut acc, out) }
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn run<const N: usize>(table: &Table8, scalars: &[[u8; 32]; N], out: &mut [Extended; N]) {
+fn run<const N: usize>(
+    table: &Table8,
+    scalars: &[[u8; 32]; N],
+    acc: &mut [Ext8<Fe10>],
+    out: &mut [Extended; N],
+) {
     // SAFETY: この関数の target_feature で、中の unsafe fn が使う命令はすべて使える
-    unsafe { super::mul_base_batch::<Fe10, N>(table, scalars, out) }
+    unsafe { super::mul_base_batch::<Fe10, N>(table, scalars, acc, out) }
 }
 
-/// [`mul_base_batch`] に続けて、1/Z と y の圧縮形式まで8鍵ずつ（[`super::mul_base_compress`]。`N` は 8 の倍数）
-pub fn mul_base_compress<const N: usize>(
+/// [`mul_base_batch`] に続けて、1/Z と y の圧縮形式まで8鍵ずつ（`N` は 8 の倍数）
+pub(crate) fn mul_base_compress<const N: usize>(
     avx512: Avx512,
     scalars: &[[u8; 32]; N],
+    acc: &mut [Ext8<Fe10>],
     ys: &mut [[u8; 32]; N],
     xs: &mut [Fe; N],
     xds: &mut [Fe; N],
 ) {
     let _ = avx512;
     // SAFETY: Avx512 があるので、CPU は下の target_feature の命令に対応している
-    unsafe { run_compress(&TABLE, scalars, ys, xs, xds) }
+    unsafe { run_compress(&TABLE, scalars, acc, ys, xs, xds) }
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn run_compress<const N: usize>(
     table: &Table8,
     scalars: &[[u8; 32]; N],
+    acc: &mut [Ext8<Fe10>],
     ys: &mut [[u8; 32]; N],
     xs: &mut [Fe; N],
     xds: &mut [Fe; N],
 ) {
     // SAFETY: この関数の target_feature で、中の unsafe fn が使う命令はすべて使える
-    unsafe { super::mul_base_compress::<Fe10, N>(table, scalars, ys, xs, xds) }
+    unsafe { super::mul_base_compress::<Fe10, N>(table, scalars, acc, ys, xs, xds) }
 }
+
+const CT_GROUPS: usize = (ct::cols(ct::W_AVX512F) - 1).div_ceil(16);
 
 static CT_TABLE: LazyLock<CtTable8> = LazyLock::new(|| CtTable8::build::<Fe10>(ct::W_AVX512F));
 
@@ -362,53 +444,69 @@ pub fn prepare_ct(_: Avx512) {
     LazyLock::force(&CT_TABLE);
 }
 
-/// [`mul_base_batch`] の定数時間版（[`super::mul_base_batch_ct`]。`N` は 8 の倍数）
+/// [`mul_base_batch`] の定数時間版（`N` は 8 の倍数）
 pub fn mul_base_batch_ct<const N: usize>(
     avx512: Avx512,
     scalars: &[[u8; 32]; N],
     out: &mut [Extended; N],
 ) {
     let _ = avx512;
+    let table = &*CT_TABLE;
+    assert_eq!(table.groups, CT_GROUPS);
+    let mut acc = vec![Ext8::zeroed(); N / 8];
     // SAFETY: Avx512 があるので、CPU は下の target_feature の命令に対応している
-    unsafe { run_ct(&CT_TABLE, scalars, out) }
+    unsafe { run_ct(table, scalars, &mut acc, out) }
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
-fn run_ct<const N: usize>(table: &CtTable8, scalars: &[[u8; 32]; N], out: &mut [Extended; N]) {
+fn run_ct<const N: usize>(
+    table: &CtTable8,
+    scalars: &[[u8; 32]; N],
+    acc: &mut [Ext8<Fe10>],
+    out: &mut [Extended; N],
+) {
     // SAFETY: この関数の target_feature で、中の unsafe fn が使う命令はすべて使える
     unsafe {
-        super::mul_base_batch_ct::<Fe10, { ct::W_AVX512F }, { ct::rows(ct::W_AVX512F) }, N>(
-            table, scalars, out,
+        super::mul_base_batch_ct::<Fe10, { ct::W_AVX512F }, { ct::rows(ct::W_AVX512F) }, CT_GROUPS, N>(
+            table, scalars, acc, out,
         )
     }
 }
 
-/// [`mul_base_compress`] の定数時間版（[`super::mul_base_compress_ct`]。`N` は 8 の倍数）
-pub fn mul_base_compress_ct<const N: usize>(
+/// [`mul_base_compress`] の定数時間版（`N` は 8 の倍数）
+pub(crate) fn mul_base_compress_ct<const N: usize>(
     avx512: Avx512,
     scalars: &[[u8; 32]; N],
+    acc: &mut [Ext8<Fe10>],
     ys: &mut [[u8; 32]; N],
     xs: &mut [Fe; N],
     xds: &mut [Fe; N],
 ) {
     let _ = avx512;
+    let table = &*CT_TABLE;
+    assert_eq!(table.groups, CT_GROUPS);
     // SAFETY: Avx512 があるので、CPU は下の target_feature の命令に対応している
-    unsafe { run_compress_ct(&CT_TABLE, scalars, ys, xs, xds) }
+    unsafe { run_compress_ct(table, scalars, acc, ys, xs, xds) }
 }
 
 #[target_feature(enable = "avx512f,avx512bw,avx512dq,avx512vl")]
 fn run_compress_ct<const N: usize>(
     table: &CtTable8,
     scalars: &[[u8; 32]; N],
+    acc: &mut [Ext8<Fe10>],
     ys: &mut [[u8; 32]; N],
     xs: &mut [Fe; N],
     xds: &mut [Fe; N],
 ) {
     // SAFETY: この関数の target_feature で、中の unsafe fn が使う命令はすべて使える
     unsafe {
-        super::mul_base_compress_ct::<Fe10, { ct::W_AVX512F }, { ct::rows(ct::W_AVX512F) }, N>(
-            table, scalars, ys, xs, xds,
-        )
+        super::mul_base_compress_ct::<
+            Fe10,
+            { ct::W_AVX512F },
+            { ct::rows(ct::W_AVX512F) },
+            CT_GROUPS,
+            N,
+        >(table, scalars, acc, ys, xs, xds)
     }
 }
 
@@ -491,15 +589,24 @@ mod tests {
         Add,
         Sub,
         Mul,
+        Square,
         Carry,
         Neg,
     }
 
     /// 8レーンの体演算が、多倍長整数の計算と一致する（入力は [`Fe10`] に書いた条件ちょうどまで）。
-    /// 乗算と繰り上げの結果は 1.01 倍未満。`neg_masked` はマスクの立ったレーンだけ反転する
+    /// 乗算・2乗・繰り上げの結果は 1.01 倍未満。`neg_masked` はマスクの立ったレーンだけ反転する
     #[rstest]
     fn arithmetic_matches_bigint(
-        #[values(Arith::Add, Arith::Sub, Arith::Mul, Arith::Carry, Arith::Neg)] op: Arith,
+        #[values(
+            Arith::Add,
+            Arith::Sub,
+            Arith::Mul,
+            Arith::Square,
+            Arith::Carry,
+            Arith::Neg
+        )]
+        op: Arith,
         avx512: Option<Avx512>,
     ) {
         let Some(_) = avx512 else { return };
@@ -508,6 +615,7 @@ mod tests {
             Arith::Add => ((4, 1), (4, 1)),
             Arith::Sub => ((4, 1), (3, 2)),
             Arith::Mul => ((5, 1), (13, 4)),
+            Arith::Square => ((3, 2), (1, 1)),
             Arith::Carry => ((1 << 37, 1), (1, 1)),
             Arith::Neg => ((3, 2), (1, 1)),
         };
@@ -522,6 +630,7 @@ mod tests {
                         Arith::Add => x.add(&y),
                         Arith::Sub => x.sub(&y),
                         Arith::Mul => x.mul(&y),
+                        Arith::Square => x.square(),
                         Arith::Carry => Field8::carry(&x),
                         Arith::Neg => x.neg_masked(k),
                     }
@@ -533,12 +642,13 @@ mod tests {
                         Arith::Add => prop_assert_eq!(g, va + vb),
                         Arith::Sub => prop_assert_eq!(modp(&g), modp(&(va - vb))),
                         Arith::Mul => prop_assert_eq!(modp(&g), modp(&(va * vb))),
+                        Arith::Square => prop_assert_eq!(modp(&g), modp(&(&va * &va))),
                         Arith::Carry => prop_assert_eq!(modp(&g), modp(&va)),
                         Arith::Neg if k >> l & 1 == 1 => prop_assert_eq!(modp(&g), modp(&-va)),
                         Arith::Neg => prop_assert_eq!(raw_lanes(&got)[l], a[l]),
                     }
                 }
-                if let Arith::Mul | Arith::Carry = op {
+                if let Arith::Mul | Arith::Square | Arith::Carry = op {
                     prop_assert!(below(&got, 101, 100), "1.01 倍以上: {:?}", raw_lanes(&got));
                 }
                 if let Arith::Neg = op {
